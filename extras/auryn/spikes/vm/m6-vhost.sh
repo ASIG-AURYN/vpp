@@ -35,10 +35,13 @@ SSHO="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTime
 
 setup_host() {
 	sudo dnf -y -q install libvirt-daemon-kvm libvirt-client qemu-kvm xorriso openssh-clients >/dev/null
-	for s in virtqemud virtnetworkd virtstoraged virtlogd; do
+	# virsh is given qemu:///system, and the daemons' sockets are started
+	# here: run outside a systemd unit, virsh found no socket to connect to.
+	for s in virtqemud virtqemud-ro virtqemud-admin virtnetworkd virtstoraged virtlogd virtlockd; do
 		sudo systemctl enable --now "$s.socket" >/dev/null 2>&1 || true
 	done
-	sudo systemctl enable --now libvirtd >/dev/null 2>&1 || true
+	# Not libvirtd as well: on EL10 the monolithic daemon conflicts with the
+	# modular ones' sockets, and starting it stops virtqemud.socket.
 	sudo mkdir -p $W/vhost
 	[ -f $W/key ] || sudo ssh-keygen -q -t ed25519 -N '' -f $W/key
 	sudo chmod 0644 $W/key.pub
@@ -94,9 +97,9 @@ domain() { # domain <guest> <interface xml> [seclabel xml]
 	  $sec
 	</domain>
 	EOF
-	sudo virsh -q destroy aspk-$g >/dev/null 2>&1 || true
-	sudo virsh -q undefine aspk-$g >/dev/null 2>&1 || true
-	sudo virsh -q define $W/$g.xml >/dev/null
+	sudo virsh -c qemu:///system -q destroy aspk-$g >/dev/null 2>&1 || true
+	sudo virsh -c qemu:///system -q undefine aspk-$g >/dev/null 2>&1 || true
+	sudo virsh -c qemu:///system -q define $W/$g.xml >/dev/null
 }
 
 wait_ssh() { # wait_ssh <ip> [seconds]
@@ -114,9 +117,9 @@ vpp_up() {
 	vpp_start $NAME "workers 0" vhost-user tap
 	vctl $NAME create vhost-user socket $W/vhost/g1.sock server >/dev/null
 	vctl $NAME create tap id 0 host-ip4-addr 192.0.2.3/29 host-if-name aspk-vpp >/dev/null
-	vctl $NAME set interface l2 bridge VirtualEthernet0/0/0 1
+	vctl $NAME set interface l2 bridge vhost-user0 1
 	vctl $NAME set interface l2 bridge tap0 1
-	vctl $NAME set interface state VirtualEthernet0/0/0 up
+	vctl $NAME set interface state vhost-user0 up
 	vctl $NAME set interface state tap0 up
 }
 
@@ -127,12 +130,12 @@ features() { # features <guest> <ip>
 		gssh "$ip" 'n=$(ls /sys/class/net | grep -v lo | head -1); echo nic $n;
 			echo features $(cat /sys/class/net/$n/device/features); ethtool -i $n; ethtool -l $n; ethtool -k $n'
 		echo "=== QEMU"
-		sudo virsh qemu-monitor-command --hmp aspk-$g 'info virtio' 2>&1
-		path=$(sudo virsh qemu-monitor-command --hmp aspk-$g 'info virtio' 2>/dev/null | awk '/virtio-net/ { print $1; exit }')
-		[ -n "$path" ] && sudo virsh qemu-monitor-command --hmp aspk-$g "info virtio-status $path" 2>&1
+		sudo virsh -c qemu:///system qemu-monitor-command --hmp aspk-$g 'info virtio' 2>&1
+		path=$(sudo virsh -c qemu:///system qemu-monitor-command --hmp aspk-$g 'info virtio' 2>/dev/null | awk '/virtio-net/ { print $1; exit }')
+		[ -n "$path" ] && sudo virsh -c qemu:///system qemu-monitor-command --hmp aspk-$g "info virtio-status $path" 2>&1
 		if [ "$g" = g1 ]; then
 			echo "=== VPP"
-			vctl $NAME show vhost-user VirtualEthernet0/0/0
+			vctl $NAME show vhost-user vhost-user0
 		fi
 	} >"$R/features-$g.txt" 2>&1
 }
@@ -142,7 +145,10 @@ boot_g1() {
 	local label=$1 t0
 	vpp_stop $NAME 2>/dev/null || true
 	vpp_up
+	# VPP makes the socket as root, 0755: QEMU runs as qemu and must write
+	# it. (AURYN's would be VPP's user's, group qemu, 0660.)
 	sudo chmod 0777 $W/vhost
+	sudo chmod 0666 $W/vhost/g1.sock
 	[ -n "$label" ] && sudo chcon "$label" $W/vhost/g1.sock
 	t0=$(date '+%H:%M:%S')
 	domain g1 "<interface type='vhostuser'><mac address='52:54:00:5b:1e:01'/>
@@ -150,14 +156,21 @@ boot_g1() {
 	      <model type='virtio'/></interface>" \
 		"<seclabel type='static' model='selinux' relabel='yes'><label>system_u:system_r:svirt_t:s0:c100,c200</label></seclabel>"
 	local started=no up=no
-	sudo virsh -q start aspk-g1 >>"$R/virsh.log" 2>&1 && started=yes
+	# QEMU waits for its first vhost-user connection before the guest runs,
+	# so a socket it may not write (the wrong MCS pair) leaves virsh start
+	# waiting for good: give it a minute, then take the guest down.
+	if sudo timeout 60 virsh -c qemu:///system -q start aspk-g1 >>"$R/virsh.log" 2>&1; then
+		started=yes
+	else
+		sudo virsh -c qemu:///system -q destroy aspk-g1 >/dev/null 2>&1
+	fi
 	[ $started = yes ] && wait_ssh 192.0.2.2 240 && up=yes
 	{
 		echo "--- socket label: ${label:-as VPP made it}"
 		ls -Z $W/vhost/g1.sock
 		sudo ps -eZ | grep -E 'qemu.*aspk-g1' | awk '{print $1}'
 		echo "started $started; guest reachable through VPP $up"
-		vctl $NAME show vhost-user VirtualEthernet0/0/0 | grep -i -E 'connected|features|socket' | head -5
+		vctl $NAME show vhost-user vhost-user0 | grep -i -E 'connected|features|socket' | head -5
 		echo "avc:"
 		sudo ausearch --input-logs -m AVC -ts today "$t0" 2>/dev/null | grep -E 'svirt|vhost|g1.sock' | tail -5
 	} >>"$R/selinux.txt" 2>&1
@@ -175,7 +188,7 @@ sudo ip addr add 192.0.2.9/29 dev aspk-g2
 sudo ip link set aspk-g2 up
 domain g2 "<interface type='ethernet'><mac address='52:54:00:5b:1e:02'/>
       <target dev='aspk-g2' managed='no'/><model type='virtio'/><driver name='vhost' queues='1'/></interface>"
-sudo virsh -q start aspk-g2 >>"$R/virsh.log" 2>&1
+sudo virsh -c qemu:///system -q start aspk-g2 >>"$R/virsh.log" 2>&1
 wait_ssh 192.0.2.10 240 && features g2 192.0.2.10
 
 # g1, three ways of labelling the socket; the last that works stays up.
@@ -196,6 +209,7 @@ sleep 3
 t0=$(date +%s.%N)
 vpp_stop $NAME TERM
 vpp_up
+sudo chmod 0666 $W/vhost/g1.sock
 sudo chcon system_u:object_r:svirt_image_t:s0:c100,c200 $W/vhost/g1.sock 2>/dev/null || true
 t1=$(date +%s.%N)
 sleep 10
@@ -233,19 +247,19 @@ for a in "${apps[@]}"; do
 	  <seclabel type='static' model='selinux' relabel='yes'><label>system_u:system_r:svirt_t:s0:c500,c600</label></seclabel>
 	</domain>
 	EOF
-	sudo virsh -q define $W/$n.xml >/dev/null && sudo virsh -q start aspk-$n >>"$R/virsh.log" 2>&1
+	sudo virsh -c qemu:///system -q define $W/$n.xml >/dev/null && sudo virsh -c qemu:///system -q start aspk-$n >>"$R/virsh.log" 2>&1
 	sleep "${APPLIANCE_BOOT:-420}"
 	{
 		echo "=== $n"
 		vctl $NAME show vhost-user | sed -n "/$n.sock/,/^Interface/p" | head -40
 	} >>"$R/appliances.txt"
-	sudo virsh -q destroy aspk-$n >/dev/null 2>&1
-	sudo virsh -q undefine aspk-$n >/dev/null 2>&1
+	sudo virsh -c qemu:///system -q destroy aspk-$n >/dev/null 2>&1
+	sudo virsh -c qemu:///system -q undefine aspk-$n >/dev/null 2>&1
 	[ "${KEEP:-0}" = 1 ] || sudo rm -f $IMG/aspk-$n.qcow2
 done
 
 if [ "${KEEP:-0}" != 1 ]; then
-	for g in g1 g2; do sudo virsh -q destroy aspk-$g >/dev/null 2>&1; sudo virsh -q undefine aspk-$g >/dev/null 2>&1; done
+	for g in g1 g2; do sudo virsh -c qemu:///system -q destroy aspk-$g >/dev/null 2>&1; sudo virsh -c qemu:///system -q undefine aspk-$g >/dev/null 2>&1; done
 	sudo ip link del aspk-g2 2>/dev/null
 	vpp_stop $NAME
 fi

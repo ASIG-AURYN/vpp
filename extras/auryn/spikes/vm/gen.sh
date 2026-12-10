@@ -27,12 +27,16 @@ setup)
 	# Zero-copy where the NIC takes it, copy where it doesn't (gve DQO: M1).
 	vctl $NAME create interface af_xdp host-if "$IF" name fab0 num-rx-queues all zero-copy \
 		prog "$BPF/auryn_xdp.o" mac-reuse no-syscall-lock
-	if ! vctl $NAME show interface | grep -qw fab0; then
+	# Copy mode, with a few tries: a VPP just stopped can leave gve's
+	# queues busy for a moment.
+	for try in 1 2 3; do
+		vpp_has_if $NAME fab0 && break
 		xdp_unpin
+		sleep 3
 		vctl $NAME create interface af_xdp host-if "$IF" name fab0 num-rx-queues all no-zero-copy \
 			prog "$BPF/auryn_xdp.o" mac-reuse no-syscall-lock
-	fi
-	vctl $NAME show interface | grep -qw fab0 || die "the generator's af_xdp interface wasn't created"
+	done
+	vpp_has_if $NAME fab0 || die "the generator's af_xdp interface wasn't created"
 	vctl $NAME set interface state fab0 up
 	vctl $NAME auryn spike sink interface fab0
 	xdp_config "$BLOCK:$SINK_CSID"

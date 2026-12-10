@@ -113,7 +113,12 @@ These come from building and running in Lima (`aspk-vpp`). GCP's are still to ru
    - Every VPP timer and rate runs 1.42 times fast there: neighbour ageing, retries, policers. The generator sent 143 kpps when asked for 100.
    - C4 (Xeon 8581C) reports 2.3 GHz in both leaves, matching its TSC.
    - Fixed on this branch: with an invariant TSC, the leaves' figure is kept only if a measurement agrees within 2%. After it, VPP reads 2.700 GHz on C3 and the generator sends 100.8 kpps. Worth sending upstream.
-5. **Rocky 10's `libxdp.a` isn't built `-fPIC` on x86_64,** so af_xdp, which links it statically, fails to link there (aarch64 links regardless). The build presets the shared `libxdp.so` and `libbpf.so` instead (`vm/build-vpp.sh`). AURYN's RPM would do the same, or build libxdp itself.
+5. **A second bug in VPP's af_xdp: a TX kick that loops forever.**
+   - `af_xdp_device_output_tx_db` retried `sendmsg` for as long as the kernel answered EAGAIN.
+   - On gve in copy mode the kernel can answer EAGAIN indefinitely (below). A worker spinning there never reaches the barrier, so VPP aborts with "worker thread deadlock".
+   - Fixed on this branch: at most 64 kicks, then a counter (`tx kick still busy after retries`), with the descriptors left on the ring for the next kick.
+6. **vhost-user's CLI has af_xdp's string bug too.** `create vhost-user socket <path>` passed the path unterminated to `strlen`, `strncpy` and `unlink`. Fixed the same way. In this tree, VPP also names the interface `vhost-user0`, not `VirtualEthernet0/0/0`.
+7. **Rocky 10's `libxdp.a` isn't built `-fPIC` on x86_64,** so af_xdp, which links it statically, fails to link there (aarch64 links regardless). The build presets the shared `libxdp.so` and `libbpf.so` instead (`vm/build-vpp.sh`). AURYN's RPM would do the same, or build libxdp itself.
 
 **What running it found**
 - **M5: as a user of its own, VPP needs three things the proposal didn't say.**
@@ -139,15 +144,55 @@ Lima: `aspk-vpp`, vz on Apple silicon, 8 vCPUs, Rocky 10.3, kernel 6.12.0-264.16
 | # | Result | Where |
 |---|---|---|
 | M1 | **Native XDP: yes, after four changes to gve; AF_XDP zero-copy: no.** Both C3 and C4 run gve in its DQO RDA queue format. It takes native XDP only with hardware GRO off, 2048-byte RX buffers (`ethtool -G rx-buf-len 2048`), at most half its queues with as many RX as TX (2 of 4 on `c3-standard-4`, 1 of 2 on `c4-standard-2`), and an MTU of 2030 or less (2040 is refused). Changing rings, channels or MTU can turn hardware GRO back on, so it's set last (`gve_xdp_prep`, `vm/lib.sh`). With all that, VPP's af_xdp works in copy mode only: zero-copy fails `xsk_socket__create` with EINVAL, kernel 6.12.0-264.20.1 (CIQ). So the fabric's MTU on an XDP NIC is about 2 KB, not the VPC's 8896, and VPP pays a copy each way. | GCP |
-| M2 | to run | GCP |
-| M3 | to run | GCP |
-| M4 | to run | GCP |
+| M2 | the table below | GCP |
+| M3 | **Yes: gve's RSS hashes the outer UDP source port.** On `c3-standard-4`, two queues, varying the source port spread 9.98 million packets evenly (4.99 million each); with the source port fixed, every packet went to one queue (10.0 million), and that queue dropped 12,442 on redirect errors. So the fabric's entropy port does the spreading, as the proposal assumes. `c4-standard-2` has one queue under XDP (1 of 2), so nothing to spread there. | GCP |
+| M4 | the table below | GCP |
 | M5 | VPP runs as `auryn-vpp` in `auryn_vpp_spike_t` and makes an af_xdp interface with our program with exactly `CAP_NET_ADMIN`, `CAP_NET_RAW`, `CAP_BPF` and `CAP_PERFMON`. Without `CAP_PERFMON` the attach is refused, as for AURYN's agents. `CAP_SYS_ADMIN` and `CAP_IPC_LOCK` aren't needed, given `LimitMEMLOCK=infinity`. audit2allow gives 25 rules for the domain (`needed.te`): netlink route and generic, `xdp_socket`, `bpf`, `capability2 { bpf perfmon }`, the sockets under `/run`, and sysfs and proc reads. | Lima |
-| M6 | to run | GCP |
+| M6 | the notes below | GCP, nested `c3-standard-8` |
 | M7 | the table below | Lima |
 | M8 | Fabric traffic stops for **332 to 340 ms** per restart, SIGKILL or SIGTERM alike: VPP answers its CLI in 226 to 268 ms, the af_xdp interface adds 50 to 90, the hairpin's config 30. That is the floor without the proposal's state segment. | Lima |
 | M9 | the table below | Lima |
 | M10 | the table below | Lima |
+
+**M2, throughput** (`gcp/run.sh m2`; 190-byte frames, a 128-byte inner packet; 65,536 flows; the offered rate climbs until loss passes 5%; DUT CPU is the whole VM's):
+
+| DUT | Variant | Highest offered with loss under 1% | Next step up | DUT CPU at 1.6 Mpps |
+|---|---|---|---|---|
+| `c3-standard-4` | VPP, af_xdp copy, L2 | 1.6 Mpps (0.7%) | 3.2M: **29 kpps delivered, the TX wedge** | 63% (polling) |
+| | VPP, af_xdp copy, flow | 400 kpps | 800k: 10% loss | |
+| | XDP (XDP_TX), L2 and flow | 1.6 Mpps (0.6–0.8%) | 3.2M: 2.15 Mpps delivered | 11–14% |
+| | tcx, L2 | 800 kpps (0.6%) | 1.6M: 18% loss | 24% |
+| | tcx, flow | 1.6 Mpps (0.8%) | 3.2M: 2.1 Mpps delivered | 30% |
+| `c4-standard-2` | VPP, af_xdp copy, L2 | 1.6 Mpps (0.8%) | 3.2M: **669 pps delivered, the wedge** | 71% |
+| | VPP, af_xdp copy, flow | 1.6 Mpps (1.2%) | 3.2M: **420 pps delivered, the wedge** | 72% |
+| | XDP, L2 and flow | 1.6 Mpps (0.6–0.9%) | 3.2M: 2.35 Mpps delivered | 12–19% |
+| | tcx, L2 | 800 kpps (0.6%) | 1.6M: 13% loss | 35% |
+| | tcx, flow | 1.6 Mpps (0.9%) | 3.2M: 1.49 Mpps delivered | 44% |
+
+What M2 says:
+- **The generator and VPC carry at least 2.35 Mpps.** The loopback ladder lost 18% at 1.6M, so the generator alone is its own limit there. The 0.6–0.8% loss from 800k to 1.6M is the path's own, in every variant.
+- **Native XDP does best on both machine types:** the most delivered, at a tenth to a fifth of VPP's CPU.
+- **tcx, today's mechanism, comes next.**
+- **VPP over af_xdp in copy mode does least on GCP today.**
+  - It is no faster than XDP to 1.6 Mpps, and it polls two cores flat out.
+  - Its flow mode loses half its capacity on C3, where the BPF variants barely notice the table.
+  - Past what the NIC takes, its transmit wedges for good. That is the kernel's AF_XDP copy-mode transmit on gve returning EAGAIN with an empty completion ring, below VPP. Only a restart of the interface clears it.
+  - The generator's own transmit wedged the same way in M4's first attempt, at 800 kpps over six workers, so it isn't only an overload effect.
+
+**M4, latency and idle CPU** (`gcp/run.sh m4`; flow mode, 190-byte frames, 1,024 flows; the generator restarted per variant, since its own copy-mode transmit wedges; latency is the generator's round trip, through the VPC and the DUT):
+
+| | VPP polling | VPP adaptive | VPP interrupt | XDP | tcx |
+|---|---|---|---|---|---|
+| Idle CPU, C3 / C4 | 51% / 52% | 0.9% / 1.8% | 1.0% / 1.7% | 0.1% / 0.0% | 0.0% / 0.2% |
+| p50 / p99 at 100 kpps, C3 | 51 / 86 µs | 61 / 179 µs | 59 / 100 µs | 50 / 84 µs | 51 / 87 µs |
+| Loss at 800 kpps | 21% C3, 0% C4 | 0–6% C3, 31% C4 | 0% C3, 21% C4 | **0%, every run** | 13–20% |
+
+- **Polling costs its cores whether there's traffic or not;** adaptive and interrupt modes idle at about 1–2%, where XDP and tcx cost nothing.
+- **Latency at 100 kpps is the same within a few µs** for polling, XDP and tcx; adaptive and interrupt add about 10 µs at p50.
+- **VPP's results at 800 kpps vary run to run,** lossless in one, a fifth or a third lost in the next. That reads as copy mode at its edge on these VMs, not as a difference between rx-modes. XDP was lossless at that rate in every run on both.
+- **C4 is about 110 µs for every variant:** that's the path between these VMs, not the DUT.
+- **Every variant shows p99 past 2 ms at 1,000 pps,** XDP included, so it isn't the data plane. gve's interrupt moderation at low rates is the likely cause, unmeasured.
+- **tcx loses 13–20% here, at 1,024 flows, against under 1% in M2 at 65,536.** With fewer flows, more packets share each flow's counters, whose atomic updates then contend across CPUs. That's a guess, unmeasured.
 
 **M10, the LPM** (`m10-lpm.sh`, RIPE RIS's riswhois dumps: 1,250,401 IPv4 and 312,275 IPv6 prefixes; 2^20 queries, random hosts inside random loaded prefixes, so the tables aren't cache-resident):
 
@@ -171,6 +216,24 @@ Lima: `aspk-vpp`, vz on Apple silicon, 8 vCPUs, Rocky 10.3, kernel 6.12.0-264.16
 A shared table for the common entries costs a second lookup, which is cheap while everything fits in cache and wins at scale. PROPOSAL.md now has the shared denylist, and mtries sized by their contents.
 
 The IPv4 mtrie alone, with nothing else loaded, measured 2.9 ns; the 3.8 to 4.2 above has both mtries sharing the ply pool. `ip4_mtrie_8_memory_usage` reports 4 bytes empty: it leaves out the root ply in the shared pool, 256 leaves of 4 bytes.
+
+**M6, vhost-user** (`vm/m6-vhost.sh`, on a nested `c3-standard-8`; Rocky 10 guests; no appliance images yet):
+- **sVirt isolates vhost-user sockets, if each is labelled.**
+  - QEMU (`svirt_t:s0:c100,c200`) connected only when the socket was `svirt_image_t` with its own MCS pair.
+  - As VPP makes it (`var_run_t`, even mode 0666), and with another guest's pair (`c300,c400`), the connection was refused (`avc: denied { write } … tclass=sock_file`). A refused guest also leaves `virsh start` waiting for good: QEMU waits for its first vhost-user connection before the guest runs.
+  - So AURYN's agent labels each socket for its guest, as libvirt labels disks.
+- **Latency is the same** in the nested VM: 83 µs average RTT through VPP's vhost-user, 87 µs through the kernel's vhost-net.
+- **A VPP restart is a link flap a guest sees.** VPP was back in 478 ms, and the guest's pings, at 100 a second, saw a 1,065 ms gap. Split rings reconnect without the guest.
+- **A guest can tell vhost-user from vhost-net:**
+
+  | In the guest | vhost-net (today) | VPP vhost-user, defaults |
+  |---|---|---|
+  | TX checksumming | on | **off** |
+  | Scatter-gather | on | **off** |
+  | TSO | on | **off** |
+  | EVENT_IDX, RING_RESET | offered | **not offered** |
+
+  The proposal planned to mask vhost-user's features down to vhost-net's. A mask can only remove features VPP has. VPP's `gso` and `event-idx` options would close part of the gap. Whether VPP has RING_RESET needs checking. This is a tell, and costs guests' TCP its offloads.
 
 **M7, the gateway** (`m7-gateway.sh`, Linux as AURYN's ports are today against VPP):
 

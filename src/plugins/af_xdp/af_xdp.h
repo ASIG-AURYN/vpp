@@ -233,7 +233,8 @@ typedef struct
   _ (TOO_MANY_SEGS, "too many packet segments")                                                    \
   _ (ZERO_LENGTH_SEG, "zero length packet segment")                                                \
   _ (SYSCALL_REQUIRED, "syscall required")                                                         \
-  _ (SYSCALL_FAILURES, "syscall failures")
+  _ (SYSCALL_FAILURES, "syscall failures")                                                         \
+  _ (SYSCALL_BUSY, "tx kick still busy after retries")
 
 typedef enum
 {

@@ -23,7 +23,7 @@ S=/opt/auryn-spike/spikes/vm
 RES=/var/tmp/auryn-spike-results
 OUT=$SPIKES_DIR/results
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-SECS=${SECS:-20}
+SECS=${SECS:-10}
 FLOWS=${FLOWS:-65536}
 SIZES=${SIZES:-"126 190 574"} # frames for 64-, 128- and 512-byte inner packets
 mkdir -p "$OUT"
@@ -95,26 +95,50 @@ m1() {
 	for v in $DUTS; do detached "$(vm_name "$v")" m1 m1-gve.sh; done
 }
 
+# M2 climbs a ladder of offered rates rather than sending flat out: on gve
+# (DQO, kernel 6.12) AF_XDP's copy-mode transmit wedges for good once it's
+# offered more than it takes (M1's notes, README). Each variant stops at its
+# first rate with more than LOSS_MAX loss, and both VPPs are restarted after
+# a variant, so a wedge can't carry over.
+RATES=${RATES:-"100000 200000 400000 800000 1600000 3200000"}
+LOSS_MAX=${LOSS_MAX:-0.05}
+M2_SIZES=${M2_SIZES:-190}
+
+m2_row() { # m2_row <dut> <machine> <variant> <mode> <size> <rate> <result> <busy>
+	local r=$7
+	echo "$1,$2,$3,$4,$5,$6,$(kv tx_pps <<<"$r"),$(kv rx_pps <<<"$r"),$(kv rx_gbps <<<"$r"),$(kv loss <<<"$r"),$(kv lat_p50_us <<<"$r"),$(kv lat_p99_us <<<"$r"),$8"
+}
+
+over() { python3 -c "import sys; sys.exit(0 if float(sys.argv[1] or 1) > float(sys.argv[2]) else 1)" "$1" "$2"; }
+
 m2() {
-	local csv=$OUT/m2-$STAMP.csv v vm csid type variant mode size r busy
-	echo "dut,machine,variant,mode,frame,tx_pps,rx_pps,rx_gbps,loss,lat_p50_us,lat_p99_us,dut_cpu_busy" >"$csv"
-	on "$GEN_VM" bash $S/gen.sh setup >"$OUT/m2-$STAMP-gen-setup.txt"
-	for size in $SIZES; do
-		r=$(gen_run "$SINK" "$size" "$FLOWS" 0 "$SECS")
-		echo "gen,$(vm_type "$GEN"),loopback,-,$size,$(kv tx_pps <<<"$r"),$(kv rx_pps <<<"$r"),$(kv rx_gbps <<<"$r"),$(kv loss <<<"$r"),$(kv lat_p50_us <<<"$r"),$(kv lat_p99_us <<<"$r")," | tee -a "$csv"
+	local csv=$OUT/m2-$STAMP.csv v vm csid type variant mode size rate r busy loss
+	echo "dut,machine,variant,mode,frame,offered_pps,tx_pps,rx_pps,rx_gbps,loss,lat_p50_us,lat_p99_us,dut_cpu_busy" >"$csv"
+	# The generator and the VPC alone: the ceiling for everything after.
+	[ "${M2_LOOPBACK:-1}" = 1 ] && for size in $M2_SIZES; do
+		on "$GEN_VM" bash $S/gen.sh setup >"$OUT/m2-$STAMP-gen-setup.txt" 2>&1
+		for rate in $RATES; do
+			r=$(gen_run "$SINK" "$size" "$FLOWS" "$rate" "$SECS")
+			m2_row gen "$(vm_type "$GEN")" loopback - "$size" "$rate" "$r" "" | tee -a "$csv"
+			over "$(kv loss <<<"$r")" "$LOSS_MAX" && break
+		done
 	done
 	for v in $DUTS; do
 		vm=$(vm_name "$v") csid=$(vm_csid "$v") type=$(vm_type "$v")
-		for variant in vpp-zc vpp-copy xdp tcx; do
-			for mode in l2 flow; do
-				on "$vm" DUT_CSID="$csid" bash $S/dut.sh "$variant" "$mode" "$csid" >"$OUT/m2-$STAMP-$vm-$variant-$mode.txt" 2>&1 ||
-					{ echo "$vm,$type,$variant,$mode,,setup failed" | tee -a "$csv"; continue; }
-				for size in $SIZES; do
-					cpu_busy "$vm" "$SECS" >"$OUT/.busy" &
-					r=$(gen_run "$csid" "$size" "$FLOWS" 0 "$SECS")
-					wait
-					busy=$(cat "$OUT/.busy")
-					echo "$vm,$type,$variant,$mode,$size,$(kv tx_pps <<<"$r"),$(kv rx_pps <<<"$r"),$(kv rx_gbps <<<"$r"),$(kv loss <<<"$r"),$(kv lat_p50_us <<<"$r"),$(kv lat_p99_us <<<"$r"),$busy" | tee -a "$csv"
+		for variant in ${M2_VARIANTS:-vpp-copy xdp tcx}; do
+			for mode in ${M2_MODES:-l2 flow}; do
+				for size in $M2_SIZES; do
+					on "$GEN_VM" bash $S/gen.sh setup >/dev/null 2>&1
+					on "$vm" DUT_CSID="$csid" bash $S/dut.sh "$variant" "$mode" "$csid" >"$OUT/m2-$STAMP-$vm-$variant-$mode.txt" 2>&1 ||
+						{ echo "$vm,$type,$variant,$mode,$size,,setup failed" | tee -a "$csv"; continue; }
+					for rate in $RATES; do
+						cpu_busy "$vm" "$SECS" >"$OUT/.busy" &
+						r=$(gen_run "$csid" "$size" "$FLOWS" "$rate" "$SECS")
+						wait
+						busy=$(cat "$OUT/.busy")
+						m2_row "$vm" "$type" "$variant" "$mode" "$size" "$rate" "$r" "$busy" | tee -a "$csv"
+						over "$(kv loss <<<"$r")" "$LOSS_MAX" && break
+					done
 				done
 			done
 		done
@@ -129,7 +153,8 @@ m3() {
 	on "$GEN_VM" bash $S/gen.sh setup >/dev/null
 	for v in $DUTS; do
 		vm=$(vm_name "$v") csid=$(vm_csid "$v")
-		on "$vm" bash $S/dut.sh vpp-zc l2 "$csid" >/dev/null
+		# Copy mode: gve DQO takes no zero-copy (M1).
+		on "$vm" bash $S/dut.sh vpp-copy l2 "$csid" >/dev/null
 		for f in "" fixed-sport; do
 			vm_ssh "$vm" "ethtool -S eth0" >"$OUT/.before"
 			gen_run "$csid" 190 16384 1000000 10 $f >/dev/null
@@ -158,21 +183,25 @@ m3() {
 }
 
 m4() {
-	local v vm csid csv=$OUT/m4-$STAMP.csv variant rx rate r idle pid
-	echo "dut,variant,rx_mode,rate,rx_pps,lat_p50_us,lat_p99_us,lat_p999_us,idle_cpu_pct" >"$csv"
-	on "$GEN_VM" bash $S/gen.sh setup >/dev/null
+	local v vm csid csv=$OUT/m4-$STAMP.csv variant rx rate r idle
+	echo "dut,variant,rx_mode,rate,tx_pps,rx_pps,loss,lat_p50_us,lat_p99_us,lat_p999_us,idle_cpu_pct" >"$csv"
 	for v in $DUTS; do
 		vm=$(vm_name "$v") csid=$(vm_csid "$v")
-		for variant in vpp-zc:polling vpp-zc:adaptive vpp-zc:interrupt xdp:- tcx:-; do
+		# Copy mode (no zero-copy on gve DQO, M1); no rate past what copy mode
+		# takes (it wedges, M2). The generator is restarted for each variant:
+		# its own copy-mode transmit wedges too, and a wedged queue carried
+		# into every run after it in M4's first attempt.
+		for variant in ${M4_VARIANTS:-vpp-copy:polling vpp-copy:adaptive vpp-copy:interrupt xdp:- tcx:-}; do
 			rx=${variant#*:} variant=${variant%%:*}
-			on "$vm" RXMODE="$rx" bash $S/dut.sh "$variant" flow "$csid" >/dev/null 2>&1 ||
+			on "$GEN_VM" bash $S/gen.sh setup >/dev/null 2>&1
+			on "$vm" RXMODE="$rx" bash $S/dut.sh "$variant" flow "$csid" >"$OUT/m4-$STAMP-$vm-$variant-$rx.txt" 2>&1 ||
 				{ echo "$vm,$variant,$rx,,setup failed" | tee -a "$csv"; continue; }
 			sleep 3
 			# Idle: the VM's CPU with no traffic, the poller's share included.
 			idle=$(cpu_busy "$vm" 10)
-			for rate in 1000 100000 0; do
+			for rate in 1000 100000 800000; do
 				r=$(gen_run "$csid" 190 1024 "$rate" "$SECS")
-				echo "$vm,$variant,$rx,$rate,$(kv rx_pps <<<"$r"),$(kv lat_p50_us <<<"$r"),$(kv lat_p99_us <<<"$r"),$(kv lat_p999_us <<<"$r"),$idle" | tee -a "$csv"
+				echo "$vm,$variant,$rx,$rate,$(kv tx_pps <<<"$r"),$(kv rx_pps <<<"$r"),$(kv loss <<<"$r"),$(kv lat_p50_us <<<"$r"),$(kv lat_p99_us <<<"$r"),$(kv lat_p999_us <<<"$r"),$idle" | tee -a "$csv"
 			done
 		done
 		on "$vm" bash $S/dut.sh stop >/dev/null 2>&1 || true

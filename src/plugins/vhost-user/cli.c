@@ -604,6 +604,11 @@ vhost_user_connect_command_fn (vlib_main_t *vm, cli_ctx_t *ctx)
   clib_error_t *error = 0;
   int rv;
 
+  /* The CLI's strings are vectors with no terminator, and
+   * vhost_user_create_if takes the socket's name as a C string (strlen,
+   * strncpy, unlink). */
+  vec_add1 (args.sock_filename, 0);
+
   /* GSO, packed-ring and event_idx features are disabled by default */
   args.feature_mask &= ~FEATURE_VIRTIO_NET_F_HOST_GUEST_TSO_FEATURE_BITS;
   args.feature_mask &= ~VIRTIO_FEATURE (VIRTIO_F_RING_PACKED);

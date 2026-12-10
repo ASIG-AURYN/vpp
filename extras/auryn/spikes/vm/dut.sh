@@ -76,11 +76,19 @@ vpp-zc | vpp-copy)
 	gve_xdp_prep "$IF" "${XDP_MTU:-2000}"
 	sudo sysctl -qw vm.nr_hugepages=${HUGEPAGES:-1024}
 	VPP_BUFFERS=${VPP_BUFFERS:-65536} VPP_PAGE=2M vpp_start $NAME "main-core 0 corelist-workers ${WORKERS:-$(workers)}"
-	vctl $NAME create interface af_xdp host-if "$IF" name fab0 num-rx-queues all $zc \
-		prog "$BPF/auryn_xdp.o" mac-reuse no-syscall-lock
 	# vppctl exits 0 on a command's error: check the interface is there.
-	# (On gve DQO, zero-copy fails here: M1.)
-	if ! vctl $NAME show interface | grep -qw fab0; then
+	# A VPP just stopped can leave gve's queues busy for a moment, so a few
+	# tries. (On gve DQO, zero-copy fails every time: M1.)
+	for try in 1 2 3; do
+		vctl $NAME create interface af_xdp host-if "$IF" name fab0 num-rx-queues all $zc \
+			prog "$BPF/auryn_xdp.o" mac-reuse no-syscall-lock
+		vpp_has_if $NAME fab0 && break
+		[ "$zc" = zero-copy ] && break
+		echo "af_xdp $zc: try $try failed" >&2
+		xdp_unpin
+		sleep 3
+	done
+	if ! vpp_has_if $NAME fab0; then
 		echo "af_xdp $zc: no interface" >&2
 		vpp_stop $NAME
 		exit 1

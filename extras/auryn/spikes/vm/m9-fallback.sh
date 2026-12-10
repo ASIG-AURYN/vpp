@@ -39,7 +39,7 @@ step() {
 	hp=$(sudo tcpdump -n -r "$R/$state.pcap" "dst net $BLOCK:$SINK_CSID::/48" 2>/dev/null | wc -l)
 	leaked=$(sudo tcpdump -n -r "$R/$state.pcap" "dst net $BLOCK:4001::/48 and ip6[7] == 63" 2>/dev/null | wc -l)
 	err=$(sudo tcpdump -n -r "$R/$state.pcap" "icmp6 and src fd00:5b1e::2 and ip6[40] < 128" 2>/dev/null | wc -l)
-	attached=$($DUTX ip -d link show dut0 | grep -q 'prog/xdp' && echo yes || echo no)
+	attached=$($DUTX ip -d link show dut0 | grep 'prog/xdp' >/dev/null && echo yes || echo no)
 	{
 		printf '%-22s hairpinned %5s  leaked %5s  icmp6_err %4s  attached %-3s  ping %s/5' \
 			"$state" "$hp" "$leaked" "$err" "$attached" "${ping:-0}"

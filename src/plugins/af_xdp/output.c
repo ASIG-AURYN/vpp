@@ -7,6 +7,9 @@
 #include <af_xdp/af_xdp.h>
 
 #define AF_XDP_TX_RETRIES 5
+/* sendmsg kicks before giving up for this frame: what's on the ring stays
+ * there, and the next frame's kick sends it. */
+#define AF_XDP_TX_KICK_RETRIES 64
 
 static_always_inline void
 af_xdp_device_output_free (vlib_main_t *vm, af_xdp_txq_t *txq, const int is_mb)
@@ -101,16 +104,22 @@ af_xdp_device_output_tx_db (vlib_main_t *vm, const vlib_node_runtime_t *node, af
   if (xsk_ring_prod__needs_wakeup (&txq->tx))
     {
       const struct msghdr msg = {};
-      int ret;
+      int ret, kicks = AF_XDP_TX_KICK_RETRIES;
       /* On tx, xsk socket will only tx up to TX_BATCH_SIZE, as defined in
        * kernel net/xdp/xsk.c. Unfortunately we do not know how much this is,
-       * our only option is to retry until everything is sent... */
+       * so retry, but not forever: a driver that stays busy (gve in copy
+       * mode at line rate) returns EAGAIN for as long as it likes, and a
+       * worker spinning here never reaches the barrier, so VPP aborts with
+       * "worker thread deadlock". The descriptors stay on the ring for the
+       * next kick. */
       do
 	{
 	  ret = sendmsg (txq->xsk_fd, &msg, MSG_DONTWAIT);
 	}
-      while (ret < 0 && EAGAIN == errno);
-      if (PREDICT_FALSE (ret < 0))
+      while (ret < 0 && EAGAIN == errno && --kicks);
+      if (PREDICT_FALSE (ret < 0 && EAGAIN == errno))
+	vlib_error_count (vm, node->node_index, AF_XDP_TX_ERROR_SYSCALL_BUSY, 1);
+      else if (PREDICT_FALSE (ret < 0))
 	{
 	  /* not EAGAIN: something bad is happening */
 	  vlib_error_count (vm, node->node_index, AF_XDP_TX_ERROR_SYSCALL_FAILURES, 1);

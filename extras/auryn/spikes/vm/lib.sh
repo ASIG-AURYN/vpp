@@ -41,7 +41,7 @@ vpp_start() {
 	local name=$1 cpu=${2:-workers 0} dir=$RUN/$1 p plugins=""
 	shift 2 || shift $#
 	for p in af_xdp auryn_spike "$@"; do
-		plugins+="  plugin ${p}_plugin.so { enable }"$'\n'
+		plugins+="  plugin ${p//-/_}_plugin.so { enable }"$'\n'
 	done
 	sudo install -d "$dir"
 	sudo chown "$(id -u)" "$dir"
@@ -102,6 +102,11 @@ vctl() {
 	shift
 	sudo env LD_LIBRARY_PATH="$(lib_dir)" "$PREFIX/bin/vppctl" -s "$RUN/$name/cli.sock" "$@"
 }
+
+# vpp_has_if <name> <interface>: whether VPP has it. Not "| grep -q": grep
+# exits at its first match, vppctl may die of SIGPIPE writing the rest, and
+# with pipefail the check then fails though the interface is there.
+vpp_has_if() { vctl "$1" show interface | grep -w "$2" >/dev/null; }
 
 # spike_get <name> <key>: one value from "show auryn spike".
 spike_get() { vctl "$1" show auryn spike | awk -v k="$2" '$1 == k { print $2 }'; }
@@ -172,5 +177,12 @@ gve_xdp_prep() {
 	sudo ethtool -L "$dev" rx "$half" tx "$half" 2>/dev/null || true
 	sudo ip link set dev "$dev" mtu "$mtu"
 	sudo ethtool -K "$dev" rx-gro-hw off 2>/dev/null || true
+	# Each change resets gve's link: af_xdp made before it's back fails.
+	local i
+	for i in $(seq 1 50); do
+		[ "$(cat /sys/class/net/"$dev"/operstate)" = up ] && break
+		sleep 0.2
+	done
+	sleep 1
 	echo "gve: rx-buf-len $(ethtool -g "$dev" | awk '/RX Buf Len/ { v = $4 } END { print v }'), queues $half of $max, mtu $(cat /sys/class/net/"$dev"/mtu), $(ethtool -k "$dev" | grep rx-gro-hw)"
 }
