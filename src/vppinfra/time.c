@@ -131,9 +131,8 @@ os_cpu_clock_frequency (void)
 
       clib_get_cpuid (0x15, &eax, &ebx, &ecx, &edx);
       if (ebx && ecx)
-	return (u64) ecx *ebx / eax;
-
-      if (max_leaf >= 0x16)
+	cpu_freq = (f64) ((u64) ecx * ebx / eax);
+      else if (max_leaf >= 0x16)
 	{
 	  /*
 	     CPUID Leaf 0x16 - Processor Frequency Information Leaf
@@ -141,9 +140,26 @@ os_cpu_clock_frequency (void)
 	   */
 
 	  clib_get_cpuid (0x16, &eax, &ebx, &ecx, &edx);
-	  if (eax)
-	    return 1e6 * (eax & 0xffff);
+	  cpu_freq = eax ? 1e6 * (eax & 0xffff) : 0;
 	}
+      else
+	cpu_freq = 0;
+
+      /* A hypervisor's leaves needn't match the TSC: GCP's C3 VMs report a
+       * 25 MHz crystal at 152/2, 1.9 GHz, for a 2.7 GHz TSC, which made
+       * every VPP timer run 42% fast, and clib_time_verify_frequency
+       * rejects a correction that large. With an invariant TSC, keep the
+       * leaves' figure only if a measurement agrees within 2%. */
+      if (cpu_freq != 0 && clib_cpu_supports_invariant_tsc ())
+	{
+	  f64 measured = estimate_clock_frequency (1e-3);
+	  f64 diff = cpu_freq > measured ? cpu_freq - measured : measured - cpu_freq;
+
+	  if (diff > 0.02 * measured)
+	    return measured;
+	}
+      if (cpu_freq != 0)
+	return cpu_freq;
     }
 #endif
 

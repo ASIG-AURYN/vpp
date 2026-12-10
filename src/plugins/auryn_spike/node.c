@@ -24,7 +24,7 @@ VLIB_NODE_FN (auryn_spike_gen_node)
   vlib_buffer_t *bufs[VLIB_FRAME_SIZE];
   u32 n = VLIB_FRAME_SIZE, i;
   u16 len = sm->gen_frame_len;
-  u64 tsc;
+  u64 now_ns;
 
   if (PREDICT_FALSE (!sm->gen_running))
     return 0;
@@ -49,7 +49,9 @@ VLIB_NODE_FN (auryn_spike_gen_node)
     return 0;
   vlib_get_buffers (vm, bis, bufs, n);
 
-  tsc = clib_cpu_time_now ();
+  /* CLOCK_MONOTONIC, once a frame: on GCP's VMs VPP doubts its own TSC
+   * rate (it rejected a 42% change), so the TSC isn't trusted for time. */
+  now_ns = unix_time_now_nsec ();
   for (i = 0; i < n; i++)
     {
       vlib_buffer_t *b = bufs[i];
@@ -76,7 +78,7 @@ VLIB_NODE_FN (auryn_spike_gen_node)
 
       st->magic = AURYN_SPIKE_MAGIC;
       st->seq = (u32) seq;
-      st->tsc = tsc;
+      st->ns = now_ns;
     }
 
   vlib_buffer_enqueue_to_single_next (vm, node, bis, sm->gen_next, n);
@@ -92,8 +94,7 @@ VLIB_NODE_FN (auryn_spike_sink_node)
   vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
   u32 *from = vlib_frame_vector_args (frame);
   u32 n = frame->n_vectors, i;
-  u64 now = clib_cpu_time_now ();
-  f64 nspc = sm->ns_per_clock;
+  u64 now = unix_time_now_nsec ();
 
   vlib_get_buffers (vm, from, bufs, n);
   for (i = 0; i < n; i++)
@@ -108,7 +109,7 @@ VLIB_NODE_FN (auryn_spike_sink_node)
 	  pt->rx_bad++;
 	  continue;
 	}
-      ns = (u64) ((f64) (now - st->tsc) * nspc);
+      ns = now > st->ns ? now - st->ns : 0;
       k = ns / AURYN_SPIKE_HIST_NS;
       if (k >= AURYN_SPIKE_HIST_N)
 	k = AURYN_SPIKE_HIST_N - 1;

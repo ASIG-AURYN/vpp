@@ -31,6 +31,20 @@ mkdir -p "$OUT"
 GEN_VM=$(vm_name "$GEN")
 SINK=$(vm_csid "$GEN")
 
+# The spikes' scripts, as they are on the Mac, onto each VM that's up, so a
+# script edited here runs without a rebuild (gcp/push.sh rebuilds).
+sync_scripts() {
+	local tarball vm
+	tarball=$(mktemp -t aspk-scripts-XXXXXX).tgz
+	COPYFILE_DISABLE=1 tar --no-xattrs --exclude=./results -C "$SPIKES_DIR" -czf "$tarball" .
+	for vm in "$@"; do
+		G compute scp "$tarball" "$vm:/tmp/aspk-scripts.tgz" --zone "$ZONE" --tunnel-through-iap >/dev/null 2>&1 &&
+			vm_ssh "$vm" "sudo rm -rf /opt/auryn-spike/spikes && sudo mkdir -p /opt/auryn-spike/spikes && sudo tar -xzf /tmp/aspk-scripts.tgz -C /opt/auryn-spike/spikes" >/dev/null 2>&1 ||
+			echo "couldn't copy the scripts to $vm" >&2
+	done
+	rm -f "$tarball"
+}
+
 on() { local vm=$1; shift; vm_ssh "$vm" "RESULTS=$RES $*"; }
 
 fetch() { # fetch <vm> <result-dir-glob>
@@ -41,12 +55,18 @@ fetch() { # fetch <vm> <result-dir-glob>
 	echo "$OUT/$(basename "$d")"
 }
 
-detached() { # detached <vm> <spike> <script> [env...]: run as a unit, wait for DONE
+# detached <vm> <spike> <script> [env...]: run in a session of its own, so
+# it outlives the SSH connection (attaching XDP can reset the NIC under it),
+# and wait for its DONE. Not a systemd unit: a unit runs in init's SELinux
+# domain, where iproute2 can't make its directories in bpffs.
+detached() {
 	local vm=$1 spike=$2 script=$3
 	shift 3
-	local envs="" e
-	for e in RESULTS=$RES "$@"; do envs+=" --setenv=$e"; done
-	vm_ssh "$vm" "sudo systemctl reset-failed aspk-$spike 2>/dev/null; sudo systemd-run --unit aspk-$spike $envs bash $S/$script"
+	local envs="RESULTS=$RES" e
+	for e in "$@"; do envs+=" $e"; done
+	# An earlier run's DONE would end the wait at once; its results are
+	# already on the Mac (fetch), so they go.
+	vm_ssh "$vm" "sudo rm -rf $RES/$spike-*; sudo mkdir -p $RES; sudo chmod 1777 $RES; sudo env $envs setsid nohup bash $S/$script >$RES/$spike-detached.log 2>&1 < /dev/null &"
 	for _ in $(seq 1 240); do
 		vm_ssh "$vm" "ls $RES/$spike-*/DONE >/dev/null 2>&1" 2>/dev/null && break
 		sleep 15
@@ -185,7 +205,18 @@ m10() {
 }
 
 case "${1:-}" in
-m1 | m2 | m3 | m4 | m6) "$1" ;;
-m10) m10 "${2:-}" ;;
+m1 | m2 | m3 | m4)
+	sync_scripts $(all_vms)
+	"$1"
+	;;
+m6)
+	sync_scripts "$(vm_name "$M6")"
+	m6
+	;;
+m10)
+	sync_scripts "${2:-$GEN_VM}"
+	m10 "${2:-}"
+	;;
+sync) sync_scripts $(all_vms) ;;
 *) sed -n '2,20p' "$0"; exit 2 ;;
 esac

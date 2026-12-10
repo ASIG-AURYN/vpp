@@ -73,10 +73,18 @@ vpp-zc | vpp-copy)
 	zc=zero-copy
 	[ "$VARIANT" = vpp-copy ] && zc=no-zero-copy
 	gw=$(gateway_mac "$IF")
+	gve_xdp_prep "$IF" "${XDP_MTU:-2000}"
 	sudo sysctl -qw vm.nr_hugepages=${HUGEPAGES:-1024}
 	VPP_BUFFERS=${VPP_BUFFERS:-65536} VPP_PAGE=2M vpp_start $NAME "main-core 0 corelist-workers ${WORKERS:-$(workers)}"
 	vctl $NAME create interface af_xdp host-if "$IF" name fab0 num-rx-queues all $zc \
 		prog "$BPF/auryn_xdp.o" mac-reuse no-syscall-lock
+	# vppctl exits 0 on a command's error: check the interface is there.
+	# (On gve DQO, zero-copy fails here: M1.)
+	if ! vctl $NAME show interface | grep -qw fab0; then
+		echo "af_xdp $zc: no interface" >&2
+		vpp_stop $NAME
+		exit 1
+	fi
 	vctl $NAME set interface state fab0 up
 	vctl $NAME set interface rx-mode fab0 "${RXMODE:-polling}"
 	vctl $NAME auryn spike hairpin interface fab0 locator "$LOC::" out "$OUT" nh-mac "$gw" mode "$MODE"
@@ -86,11 +94,13 @@ vpp-zc | vpp-copy)
 	;;
 tcx)
 	stop_all
+	gve_xdp_prep "$IF" "${XDP_MTU:-2000}" # the same NIC settings as the XDP variants
 	bpf_load
 	sudo bpftool net attach tcx_ingress pinned "$HP/progs/hairpin_tcx" dev "$IF"
 	;;
 xdp)
 	stop_all
+	gve_xdp_prep "$IF" "${XDP_MTU:-2000}"
 	bpf_load
 	sudo bpftool net attach xdpdrv pinned "$HP/progs/hairpin_xdp" dev "$IF"
 	;;

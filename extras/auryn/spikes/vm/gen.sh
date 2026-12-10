@@ -21,10 +21,18 @@ setup)
 	n=$(nproc)
 	workers=1
 	[ "$n" -ge 4 ] && workers="1-$((n - 2))"
+	gve_xdp_prep "$IF" "${XDP_MTU:-2000}"
 	sudo sysctl -qw vm.nr_hugepages=${HUGEPAGES:-2048}
 	VPP_BUFFERS=${VPP_BUFFERS:-131072} VPP_PAGE=2M vpp_start $NAME "main-core 0 corelist-workers ${WORKERS:-$workers}"
+	# Zero-copy where the NIC takes it, copy where it doesn't (gve DQO: M1).
 	vctl $NAME create interface af_xdp host-if "$IF" name fab0 num-rx-queues all zero-copy \
 		prog "$BPF/auryn_xdp.o" mac-reuse no-syscall-lock
+	if ! vctl $NAME show interface | grep -qw fab0; then
+		xdp_unpin
+		vctl $NAME create interface af_xdp host-if "$IF" name fab0 num-rx-queues all no-zero-copy \
+			prog "$BPF/auryn_xdp.o" mac-reuse no-syscall-lock
+	fi
+	vctl $NAME show interface | grep -qw fab0 || die "the generator's af_xdp interface wasn't created"
 	vctl $NAME set interface state fab0 up
 	vctl $NAME auryn spike sink interface fab0
 	xdp_config "$BLOCK:$SINK_CSID"

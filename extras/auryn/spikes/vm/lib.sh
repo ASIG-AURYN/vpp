@@ -43,7 +43,8 @@ vpp_start() {
 	for p in af_xdp auryn_spike "$@"; do
 		plugins+="  plugin ${p}_plugin.so { enable }"$'\n'
 	done
-	sudo install -d -o "$(id -u)" "$dir"
+	sudo install -d "$dir"
+	sudo chown "$(id -u)" "$dir"
 	sudo tee "$dir/startup.conf" >/dev/null <<-EOF
 	unix {
 	  nodaemon
@@ -63,8 +64,11 @@ vpp_start() {
 	$plugins}
 	EOF
 	sudo rm -f "$dir/cli.sock"
-	sudo env LD_LIBRARY_PATH="$(lib_dir)" "$PREFIX/bin/vpp" -c "$dir/startup.conf" \
-		>"$dir/stdout" 2>&1 &
+	# A session of its own, forked off sudo (which would pass on the SSH
+	# session's SIGHUP): on GCP the scripts that start VPP and those that
+	# drive it come in over separate SSH sessions, and VPP must outlive each.
+	sudo setsid -f env LD_LIBRARY_PATH="$(lib_dir)" "$PREFIX/bin/vpp" -c "$dir/startup.conf" \
+		>"$dir/stdout" 2>&1 </dev/null &
 	echo $! | sudo tee "$dir/pid.sudo" >/dev/null
 	local i
 	for i in $(seq 1 200); do
@@ -152,3 +156,21 @@ gateway_mac() {
 
 # The first global IPv6 address on <dev>.
 global6() { ip -6 -o addr show dev "$1" scope global | awk '{ split($4, a, "/"); print a[1]; exit }'; }
+
+# gve_xdp_prep <dev> [mtu]: what gve (DQO RDA, as on C3 and C4) needs before
+# it takes native XDP, found by M1: hardware GRO off, 2048-byte RX buffers,
+# at most half the queues with as many RX as TX, and an MTU under 2048
+# (2020 works, 2040 doesn't). GRO is checked last: changing the rings, the
+# channels or the MTU can turn it back on. Prints what it set.
+gve_xdp_prep() {
+	local dev=$1 mtu=${2:-2000} max half
+	[ "$(ethtool -i "$dev" 2>/dev/null | awk '/^driver:/ { print $2 }')" = gve ] || return 0
+	max=$(ethtool -l "$dev" | awk '/maximums/ { m = 1 } m && /^RX:/ { print $2; exit }')
+	half=$(( max / 2 ))
+	[ "$half" -ge 1 ] || half=1
+	sudo ethtool -G "$dev" rx-buf-len 2048 2>/dev/null || true
+	sudo ethtool -L "$dev" rx "$half" tx "$half" 2>/dev/null || true
+	sudo ip link set dev "$dev" mtu "$mtu"
+	sudo ethtool -K "$dev" rx-gro-hw off 2>/dev/null || true
+	echo "gve: rx-buf-len $(ethtool -g "$dev" | awk '/RX Buf Len/ { v = $4 } END { print v }'), queues $half of $max, mtu $(cat /sys/class/net/"$dev"/mtu), $(ethtool -k "$dev" | grep rx-gro-hw)"
+}

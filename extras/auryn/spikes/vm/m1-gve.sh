@@ -2,14 +2,17 @@
 # M1: does gve take AF_XDP zero-copy, at which MTUs, with which queue
 # layout? On a GCP spike VM. Attaching XDP may reset the NIC, which drops
 # an SSH session for a moment, so gcp/run.sh starts this detached
-# (systemd-run) and fetches the results after.
+# (setsid) and fetches the results after.
 #
 # Records:
 #   env.txt     kernel, driver and firmware, queue format (GQI or DQO), the
 #               channels and rings, the NIC's MTU, the VM's machine type
+#   prep.txt    what gve needed before it took XDP (gve_xdp_prep in lib.sh:
+#               hardware GRO off, 2048-byte RX buffers, half the queues);
+#               found by hand on 2026-12-10, each refusal naming the next
 #   mtu.txt     for each MTU: native XDP attach of auryn_xdp (ok or the
 #               kernel's message), the channels after
-#   vpp.txt     VPP af_xdp at the NIC's MTU: zero-copy asked, what was had
+#   vpp.txt     VPP af_xdp at XDP_MTU (2000): zero-copy asked, what was had
 #               (from VPP's show hardware), copy mode for comparison
 #
 # auryn_xdp's config stays empty, so nothing is taken from the kernel: SSH
@@ -18,7 +21,8 @@ set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 R=${R:-$(result_dir m1)}
 IF=${IF:-eth0}
-MTUS=${MTUS:-"1500 1580 1600 2048 3000 3498 4000 8896"}
+MTUS=${MTUS:-"1500 1580 1600 1800 2000 2020 2030 2040 2048 4000 8896"}
+XDP_MTU=${XDP_MTU:-2000}
 
 {
 	echo "machine_type $(curl -fsS -H 'Metadata-Flavor: Google' \
@@ -38,10 +42,16 @@ MTUS=${MTUS:-"1500 1580 1600 2048 3000 3498 4000 8896"}
 } >"$R/env.txt" 2>&1
 
 orig_mtu=$(cat /sys/class/net/"$IF"/mtu)
+# What gve refuses with first, as it is: the reason for each step of the prep.
+sudo ip link set dev "$IF" xdpdrv obj "$BPF/auryn_xdp_nopin.o" sec xdp >"$R/prep.txt" 2>&1 &&
+	echo "native XDP attached before any prep" >>"$R/prep.txt"
+sudo ip link set dev "$IF" xdp off 2>/dev/null
+gve_xdp_prep "$IF" "$XDP_MTU" >>"$R/prep.txt" 2>&1
 xdp_unpin
 for mtu in $MTUS; do
 	sudo ip link set dev "$IF" mtu "$mtu" 2>"$R/err" || { echo "mtu $mtu: set failed: $(cat "$R/err")" >>"$R/mtu.txt"; continue; }
-	if sudo ip link set dev "$IF" xdpdrv obj "$BPF/auryn_xdp.o" sec xdp 2>"$R/err"; then
+	sudo ethtool -K "$IF" rx-gro-hw off 2>/dev/null
+	if sudo ip link set dev "$IF" xdpdrv obj "$BPF/auryn_xdp_nopin.o" sec xdp 2>"$R/err"; then
 		res=ok
 	else
 		res="failed: $(tr '\n' ' ' <"$R/err")"
@@ -52,7 +62,7 @@ for mtu in $MTUS; do
 	sleep 2
 	xdp_unpin
 done
-sudo ip link set dev "$IF" mtu "$orig_mtu"
+gve_xdp_prep "$IF" "$XDP_MTU" >/dev/null
 
 for zc in zero-copy no-zero-copy; do
 	xdp_unpin
@@ -60,7 +70,7 @@ for zc in zero-copy no-zero-copy; do
 	out=$(vctl m1 create interface af_xdp host-if "$IF" name fab0 num-rx-queues all $zc \
 		prog "$BPF/auryn_xdp.o" mac-reuse no-syscall-lock 2>&1)
 	{
-		echo "=== $zc at mtu $orig_mtu: ${out:-created}"
+		echo "=== $zc at mtu $XDP_MTU (the NIC's was $orig_mtu): ${out:-created}"
 		vctl m1 show hardware-interfaces fab0 2>&1
 		vctl m1 show interface rx-placement 2>&1
 	} >>"$R/vpp.txt"

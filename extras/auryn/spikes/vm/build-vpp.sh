@@ -15,14 +15,19 @@ PREFIX=/opt/auryn-spike/vpp
 PLUGINS="af_xdp,auryn_spike,vhost-user,tap,memif,ping"
 
 deps() {
-	sudo dnf -y -q install dnf-plugins-core
+	local pkgs="gcc gcc-c++ clang llvm cmake ninja-build make git
+		python3 python3-ply python3-pip
+		libxdp-devel libxdp-static libbpf-devel libbpf-static xdp-tools bpftool
+		elfutils-libelf-devel zlib-devel
+		numactl-devel libuuid-devel openssl-devel kernel-headers
+		iproute ethtool tcpdump jq" missing
+	rpm -q dnf-plugins-core >/dev/null 2>&1 || sudo dnf -y -q install dnf-plugins-core
 	sudo dnf config-manager --set-enabled crb
-	sudo dnf -y -q install gcc gcc-c++ clang llvm cmake ninja-build make git \
-		python3 python3-ply python3-pip \
-		libxdp-devel libxdp-static libbpf-devel libbpf-static xdp-tools bpftool \
-		elfutils-libelf-devel zlib-devel \
-		numactl-devel libuuid-devel openssl-devel kernel-headers \
-		iproute ethtool tcpdump jq
+	# Only what's missing: asking dnf for packages already installed makes it
+	# chase their best candidates, which a mirror mid-update may not hold
+	# whole (openssl-devel without its openssl-libs, 2026-12-10).
+	missing=$(rpm -q $pkgs | awk '/is not installed/ { print $2 }' || true)
+	[ -z "$missing" ] || sudo dnf -y -q install $missing
 }
 
 deps

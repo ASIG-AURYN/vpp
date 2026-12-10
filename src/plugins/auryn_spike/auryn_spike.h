@@ -5,9 +5,9 @@
  * Three roles, one per VPP instance:
  *   gen      generates AURYN-shaped fabric traffic (IPv6, UDP to 6080 with a
  *            zero checksum, GUE variant 1, an inner IPv4/UDP packet whose
- *            payload carries a magic, a sequence number and the TSC at send);
+ *            payload carries a magic, a sequence number and the send time);
  *   sink     counts what comes back and builds a latency histogram from the
- *            TSC, which is valid because gen and sink run in one VPP;
+ *            send time (CLOCK_MONOTONIC), valid since gen and sink share a host;
  *   hairpin  the device under test: a flow node's per-packet work, in two
  *            modes: "l2" rewrites the outer destination and the Ethernet
  *            header only; "flow" also hashes the inner pair (auryn_pair_hash,
@@ -51,7 +51,7 @@ typedef struct
 {
   u32 magic;
   u32 seq;
-  u64 tsc;
+  u64 ns; /* CLOCK_MONOTONIC at send */
 } __clib_packed auryn_spike_stamp_t;
 
 typedef enum

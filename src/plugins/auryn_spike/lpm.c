@@ -210,19 +210,18 @@ typedef struct
 #define TIME(label, expr)                                                     \
   do                                                                          \
     {                                                                         \
-      u64 _t0 = clib_cpu_time_now (), _t1;                                    \
+      u64 _t0 = unix_time_now_nsec (), _t1;                                    \
       for (i = 0; i < lookups; i++)                                           \
 	sink += (expr);                                                       \
-      _t1 = clib_cpu_time_now ();                                             \
+      _t1 = unix_time_now_nsec ();                                             \
       vlib_cli_output (vm, label "_ns_per_lookup %.1f",                      \
-		       (f64) (_t1 - _t0) * sm->ns_per_clock / lookups);       \
+		       (f64) (_t1 - _t0) / lookups);       \
     }                                                                         \
   while (0)
 
 static clib_error_t *
 auryn_spike_lpm_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
-  auryn_spike_main_t *sm = &auryn_spike_main;
   auryn_spike_lpm_t *t = 0;
   u8 *file = 0;
   u32 lookups = 10000000, n4 = 0, n6 = 0, i, seed = 0x5eed;

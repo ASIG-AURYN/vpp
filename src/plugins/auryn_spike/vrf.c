@@ -199,7 +199,6 @@ parse6 (const char *s, ip6_address_t *a, u32 *len)
 static clib_error_t *
 auryn_spike_vrf_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
-  auryn_spike_main_t *sm = &auryn_spike_main;
   u32 n_vrfs = 100, operators = 5, lookups = 10000000, seed = 0x5eed, i, v, k, len;
   int shared = 0;
   ip4_mtrie_8_t *m4 = 0, global4;
@@ -236,7 +235,7 @@ auryn_spike_vrf_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_c
   clib_bihash_init_8_16 (&t6->l1, "auryn-spike-vrf6-l1", 1 << 18, 1ULL << 28);
 
   /* IPv4. Table 0 is the shared one; VRFs are 1 to n. */
-  t0 = clib_cpu_time_now ();
+  t0 = unix_time_now_nsec ();
   h0 = heap_used ();
   vec_validate (m4, n_vrfs);
   if (shared)
@@ -288,8 +287,8 @@ auryn_spike_vrf_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_c
 	}
     }
   h2 = heap_used ();
-  t1 = clib_cpu_time_now ();
-  build_s = (f64) (t1 - t0) * sm->ns_per_clock / 1e9;
+  t1 = unix_time_now_nsec ();
+  build_s = (f64) (t1 - t0) / 1e9;
 
   vlib_cli_output (vm, "layout %s", shared ? "shared" : "copied");
   vlib_cli_output (vm, "vrfs %u", n_vrfs);
@@ -327,7 +326,7 @@ auryn_spike_vrf_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_c
 	}
     }
 
-  t0 = clib_cpu_time_now ();
+  t0 = unix_time_now_nsec ();
   for (i = 0; i < lookups; i++)
     {
       u32 j = i & (n_queries - 1), r = v4_lookup (m4 + qv[j], &q4[j]);
@@ -336,10 +335,10 @@ auryn_spike_vrf_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_c
 	r = longer (r, v4_lookup (&global4, &q4[j]));
       sink += r;
     }
-  t1 = clib_cpu_time_now ();
-  vlib_cli_output (vm, "v4_ns_per_lookup %.1f", (f64) (t1 - t0) * sm->ns_per_clock / lookups);
+  t1 = unix_time_now_nsec ();
+  vlib_cli_output (vm, "v4_ns_per_lookup %.1f", (f64) (t1 - t0) / lookups);
 
-  t0 = clib_cpu_time_now ();
+  t0 = unix_time_now_nsec ();
   for (i = 0; i < lookups; i++)
     {
       u32 j = i & (n_queries - 1), r = v6_lookup (t6, qv[j], &q6[j]);
@@ -348,8 +347,8 @@ auryn_spike_vrf_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_c
 	r = longer (r, v6_lookup (t6, 0, &q6[j]));
       sink += r;
     }
-  t1 = clib_cpu_time_now ();
-  vlib_cli_output (vm, "v6_ns_per_lookup %.1f", (f64) (t1 - t0) * sm->ns_per_clock / lookups);
+  t1 = unix_time_now_nsec ();
+  vlib_cli_output (vm, "v6_ns_per_lookup %.1f", (f64) (t1 - t0) / lookups);
   vlib_cli_output (vm, "checksum %llu", sink);
 
   /* Like lpm.c, leave the mtries' plies to the process. */

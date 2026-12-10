@@ -13,20 +13,35 @@ static clib_error_t *
 auryn_spike_init (vlib_main_t *vm)
 {
   auryn_spike_main_t *sm = &auryn_spike_main;
-  auryn_spike_thread_t *pt;
 
   sm->vm = vm;
   sm->vnm = vnet_get_main ();
   sm->gen_sw_if_index = sm->sink_sw_if_index = ~0;
   sm->hp_rx_sw_if_index = sm->hp_tx_sw_if_index = ~0;
   sm->ns_per_clock = 1e9 / vm->clib_time.clocks_per_second;
+  return 0;
+}
+
+VLIB_INIT_FUNCTION (auryn_spike_init);
+
+/* Per-thread state, sized once the workers exist: init functions run before
+ * start_workers, when vlib_get_n_threads () is still 1, and a worker's first
+ * packet would index past the vector. */
+static clib_error_t *
+auryn_spike_main_loop_enter (vlib_main_t *vm)
+{
+  auryn_spike_main_t *sm = &auryn_spike_main;
+  auryn_spike_thread_t *pt;
+
   vec_validate_aligned (sm->per_thread, vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
   vec_foreach (pt, sm->per_thread)
     vec_validate (pt->hist, AURYN_SPIKE_HIST_N - 1);
   return 0;
 }
 
-VLIB_INIT_FUNCTION (auryn_spike_init);
+VLIB_MAIN_LOOP_ENTER_FUNCTION (auryn_spike_main_loop_enter) = {
+  .runs_after = VLIB_INITS ("start_workers"),
+};
 
 VLIB_PLUGIN_REGISTER () = {
   .version = VPP_BUILD_VER,

@@ -107,6 +107,14 @@ These come from building and running in Lima (`aspk-vpp`). GCP's are still to ru
    - So `prog /path/auryn_xdp.o` tried to load `/path/auryn_xdp.o3`. `host-if`, `name` and `netns` read past their ends the same way.
    - Fixed on this branch the way tap's helper does it (`vec_add1 (s, 0)`). Worth sending upstream. The API path isn't affected.
 
+4. **A bug in VPP's clock on GCP's C3 VMs: every VPP timer runs 42% fast.**
+   - VPP takes the TSC's rate from CPUID leaf 0x15, else 0x16, unchecked (`src/vppinfra/time.c`). On C3 (Xeon 8481C), GCP's hypervisor reports a 25 MHz crystal at 152/2, so 1.9 GHz, for a TSC the kernel measures at 2.7 GHz.
+   - `clib_time_verify_frequency` sees the gap, and rejects a correction that large ("Rejecting large frequency change of 42.11%").
+   - Every VPP timer and rate runs 1.42 times fast there: neighbour ageing, retries, policers. The generator sent 143 kpps when asked for 100.
+   - C4 (Xeon 8581C) reports 2.3 GHz in both leaves, matching its TSC.
+   - Fixed on this branch: with an invariant TSC, the leaves' figure is kept only if a measurement agrees within 2%. After it, VPP reads 2.700 GHz on C3 and the generator sends 100.8 kpps. Worth sending upstream.
+5. **Rocky 10's `libxdp.a` isn't built `-fPIC` on x86_64,** so af_xdp, which links it statically, fails to link there (aarch64 links regardless). The build presets the shared `libxdp.so` and `libbpf.so` instead (`vm/build-vpp.sh`). AURYN's RPM would do the same, or build libxdp itself.
+
 **What running it found**
 - **M5: as a user of its own, VPP needs three things the proposal didn't say.**
   - `unix { runtime-dir … }`. Otherwise it wants `/run/user/<uid>`, which a system user hasn't got.
@@ -130,7 +138,7 @@ Lima: `aspk-vpp`, vz on Apple silicon, 8 vCPUs, Rocky 10.3, kernel 6.12.0-264.16
 
 | # | Result | Where |
 |---|---|---|
-| M1 | to run | GCP |
+| M1 | **Native XDP: yes, after four changes to gve; AF_XDP zero-copy: no.** Both C3 and C4 run gve in its DQO RDA queue format. It takes native XDP only with hardware GRO off, 2048-byte RX buffers (`ethtool -G rx-buf-len 2048`), at most half its queues with as many RX as TX (2 of 4 on `c3-standard-4`, 1 of 2 on `c4-standard-2`), and an MTU of 2030 or less (2040 is refused). Changing rings, channels or MTU can turn hardware GRO back on, so it's set last (`gve_xdp_prep`, `vm/lib.sh`). With all that, VPP's af_xdp works in copy mode only: zero-copy fails `xsk_socket__create` with EINVAL, kernel 6.12.0-264.20.1 (CIQ). So the fabric's MTU on an XDP NIC is about 2 KB, not the VPC's 8896, and VPP pays a copy each way. | GCP |
 | M2 | to run | GCP |
 | M3 | to run | GCP |
 | M4 | to run | GCP |
