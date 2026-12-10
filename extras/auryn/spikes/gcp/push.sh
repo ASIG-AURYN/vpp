@@ -22,7 +22,7 @@ for vm in "${vms[@]}"; do
 	[ -n "$vm" ] || continue
 	(
 		G compute scp "$tarball" "$vm:/tmp/vpp-spike.tgz" --zone "$ZONE" --tunnel-through-iap
-		vm_ssh "$vm" "sudo rm -rf ~/vpp-spike && mkdir -p ~/vpp-spike && tar -xzf /tmp/vpp-spike.tgz -C ~/vpp-spike && echo '$version' > ~/vpp-spike/src/scripts/.version && bash ~/vpp-spike/extras/auryn/spikes/vm/build-vpp.sh"
+		vm_ssh "$vm" "sudo pkill -f 'ninja -[C]'; sudo rm -rf ~/vpp-spike && mkdir -p ~/vpp-spike && tar -xzf /tmp/vpp-spike.tgz -C ~/vpp-spike && echo '$version' > ~/vpp-spike/src/scripts/.version && bash ~/vpp-spike/extras/auryn/spikes/vm/build-vpp.sh"
 	) >"$SPIKES_DIR/results/push-$vm.log" 2>&1 &
 	pids+=($!)
 	echo "building on $vm (results/push-$vm.log)"

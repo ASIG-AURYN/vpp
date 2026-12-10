@@ -222,7 +222,14 @@ AURYN's LPM keys are a scope that is matched whole (a VRF, a site and circuit, a
 - `ip4_mtrie_16`: a root of 64 Ki leaves, then 8-bit plies, so three dependent loads. Leaves are written with release stores (`ip4_mtrie.c:202`), so readers never lock. It costs 320 KiB before its first route.
 - `ip4_mtrie_8`: 8-bit plies throughout, four loads, about 1 KiB empty.
 - Measured over a full table, 3.8 to 4.2 ns against 5.1 to 5.4, and 49.6 MB each.
-- **Which to use.** The scopes multiply: up to 16,383 VRFs, each (site, circuit) pair, each (environment, VRF) pair, and `ingress_lpm`'s (policy, VRF, protocol, port). The 16-bit form for every scope would be thousands of tables at 320 KiB each, nearly all empty. So `ip4_mtrie_16` is for the tables a full table of routes may fill (`class_lpm`, `deny_lpm`, `auryn_route`), and `ip4_mtrie_8` for the rest.
+- **Which to use: by contents, not by kind.**
+  - The scopes multiply: up to 16,383 VRFs, each (site, circuit) pair, each (environment, VRF) pair, and `ingress_lpm`'s (policy, VRF, protocol, port).
+  - Choosing by kind (the 16-bit form for `class_lpm`, `deny_lpm` and `auryn_route`) would still give every VRF a 320 KiB denylist: 5 GiB at 16,383 VRFs, before a route of their own.
+  - So every table starts as an `ip4_mtrie_8`, and is promoted to an `ip4_mtrie_16` when it passes 10,000 IPv4 prefixes. The threshold is a setting; M10 suggests it, M2 will check it.
+  - **Promotion** builds the new mtrie on the main thread from the table's own prefix list, which the plugin keeps for dumps anyway. A full table takes well under a second. It then stores the table's pointer and frees the old mtrie after `vlib_worker_wait_one_loop`, as other table swaps do.
+  - A lookup finds the old form or the new, both complete.
+  - There's no demotion: a table that shrinks keeps its 320 KiB.
+  - So only the VRFs that carry big tables pay for the fast root.
 - **The exports.** Neither mtrie's `init`, `route_add`, `route_del`, `free` or `memory_usage` is exported from libvnet. The spike's branch adds `__clib_export` to them, a change to upstream or carry.
 
 **IPv6: a bihash, with a first level by /32.**
@@ -236,6 +243,21 @@ AURYN's LPM keys are a scope that is matched whole (a VRF, a site and circuit, a
   - The first design probed every length present, longest first, as VPP's own IPv6 forwarding does. With RIS's 62 distinct lengths that was 33.3 probes and about 600 ns.
   - Small tables (a VRF's few prefixes, the martians) behave the same in either form. The first level costs one probe and saves the rest.
 - **Updates** keep the first level in step. A put sets its length's bit under the prefix's /32. A delete clears it when the last prefix of that length under that /32 goes, which needs a count per bit, or a probe of the main table, on delete only.
+
+**The denylist's common entries are one table, not a copy in every VRF.**
+- **Today.** AURYN writes the martians and its own infrastructure into every VRF's `deny_lpm`, beside the operators' own entries (ARCHITECTURE.md, flow layer). That's because a BPF LPM's key includes the VRF, so there's no other way to reach them from a VRF's lookup.
+- **In the plugin,** they go in one shared table, per family, and each VRF's `deny_lpm` holds only its operators' entries. A lookup reads both and the longer match wins. On a tie the shared entry wins, as the stricter reason (martian or infrastructure before the operators' list).
+- **The same holds on every role:** the flow node's `deny_lpm`, the edge's, and the gate's on the workload node.
+- **The agent splits what it writes,** by the reason each entry already carries (1 martian, 2 infrastructure, 3 the operators' list). Nothing changes in the controller or the fabric's messages.
+- **Measured at 16,383 VRFs** (M10's `vrf-bench`; 28 IPv4 and 19 IPv6 common prefixes, 5 operator entries per VRF):
+
+  | | Copied, as today | Shared |
+  |---|---|---|
+  | Memory | 60.6 KB a VRF, 992 MB in all | 18.1 KB a VRF, 297 MB |
+  | IPv4 lookup | 14.0 ns | 8.5 ns |
+  | IPv6 lookup | 205 ns | 118 ns |
+
+  The shared table's second lookup costs about 0.5 ns (IPv4) and 6 ns (IPv6) while everything fits in cache, at 1 and 100 VRFs. At scale the shared layout wins on both counts: one hot table, rather than 16,383 copies competing for cache.
 
 **Updates.**
 - `auryn_lpm_update` carries puts and deletes together. The plugin applies the puts longest prefix first, then the deletes shortest first: the order `syncLPM` keeps today (`auryn-ng/internal/dataplane/dataplane.go:619-695`, ARCHITECTURE.md:271). So a lookup always finds the old answer or the new one.
@@ -843,7 +865,8 @@ That is likely 1 to 3 seconds; [to measure](#measurements-before-building). A de
 - A flow node's state segment for 1<<20 flows: about 64 MiB of records and 64 MiB of buckets, plus `nat_rev`'s 1<<18.
 - The workload node's `gate_flows` (1<<17) and neighbour flows (1<<16): about 20 MiB.
 - `class_lpm` at 170,000 entries: tens of MiB.
-- Every role fits in 1 GiB of main heap.
+- The denylists at 16,383 VRFs: about 300 MB, shared; about a gigabyte, if copied as today.
+- Every role fits in 1 GiB of main heap at the scales the regions run now, and 2 GiB with every VRF in use.
 
 ## Phases
 
@@ -926,7 +949,7 @@ The fabric's wire format is the same throughout, so phase 2's region can stop th
 | `site_circuits` | HASH 1<<12 | `clib_bihash_8_8` on (site, circuit) | agent |
 | `reaches` | LPM 1<<12 | `auryn_lpm`, scope (site, circuit) | agent |
 | `circuit_prefixes` | LPM 1<<12 | `auryn_lpm`, scope (site, circuit) | agent |
-| `deny_lpm` | LPM 1<<14 | `auryn_lpm`, scope VRF | agent |
+| `deny_lpm` | LPM 1<<14 | `auryn_lpm`: the martians and infrastructure in one shared table, the operators' entries scoped by VRF ([LPM](#lpm-tables)) | agent |
 | `rates` | LRU 1<<17 | two flat vectors (instance, deployment) in the state segment | data path |
 | `class_lpm` | LPM 1<<20 | `auryn_lpm`, scope VRF | agent |
 | `ingress_lpm` | LPM 1<<20 | `auryn_lpm`, scope (policy, VRF, protocol, port) | agent |
@@ -963,7 +986,7 @@ The fabric's wire format is the same throughout, so phase 2's region can stop th
 | `gate_verdicts` | `auryn_lpm`, scope (instance, protocol, port), agent only |
 | `gate_redirectors` | flat vector 1–255 |
 | `ring` | `u64 ring[4096]` |
-| `deny_lpm` | `auryn_lpm`, scope VRF |
+| `deny_lpm` | `auryn_lpm`: shared martians and infrastructure, the operators' entries by VRF |
 | `gate_rates`, `gate_learn_rates` | flat vectors in the state segment |
 | `gate_dns` | state segment, 1<<14 |
 | `gate_events`, `gate_learn` | rings |

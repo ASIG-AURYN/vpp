@@ -2,11 +2,11 @@
 # The GCP spikes' settings, sourced by the other gcp/ scripts. Override any
 # of them in the environment.
 #
-# Spikes run in cmm-gcp-sandbox2, on a network of their own, torn down after
-# (gcp/down.sh). Every gcloud call names the project; nothing changes
-# gcloud's configured one.
+# Spikes run in asig-auryn-cmm (Chris, 2026-12-10), on a network of their
+# own, torn down after (gcp/down.sh). Every gcloud call names the project;
+# nothing changes gcloud's configured one.
 
-PROJECT=${PROJECT:-cmm-gcp-sandbox2}
+PROJECT=${PROJECT:-asig-auryn-cmm}
 export CLOUDSDK_BILLING_QUOTA_PROJECT=$PROJECT
 REGION=${REGION:-us-east1}
 ZONE=${ZONE:-us-east1-b}

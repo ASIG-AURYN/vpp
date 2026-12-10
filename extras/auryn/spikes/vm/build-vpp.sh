@@ -30,12 +30,15 @@ deps
 
 cd "$SRC"
 mkdir -p "$BUILD"
-if [ ! -f "$BUILD/build.ninja" ]; then
-	cmake -G Ninja -S src -B "$BUILD" \
-		-DCMAKE_BUILD_TYPE=release \
-		-DCMAKE_INSTALL_PREFIX="$PREFIX" \
-		-DVPP_PLUGINS="$PLUGINS"
-fi
+# af_xdp links libxdp and libbpf statically by default, and Rocky 10's
+# libxdp.a isn't built -fPIC on x86_64, so it can't go into a shared plugin
+# (aarch64 links regardless). Preset the shared ones: find_library keeps a
+# path already given. The same on both, so Lima and GCP build alike.
+cmake -G Ninja -S src -B "$BUILD" \
+	-DCMAKE_BUILD_TYPE=release \
+	-DCMAKE_INSTALL_PREFIX="$PREFIX" \
+	-DVPP_PLUGINS="$PLUGINS" \
+	-DXDP_LIB=/usr/lib64/libxdp.so -DBPF_LIB=/usr/lib64/libbpf.so >/dev/null
 ninja -C "$BUILD"
 sudo ninja -C "$BUILD" install >/dev/null
 

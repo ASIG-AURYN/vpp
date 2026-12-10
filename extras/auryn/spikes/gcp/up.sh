@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Makes the GCP spikes' network and VMs in $PROJECT (cmm-gcp-sandbox2).
+# Makes the GCP spikes' network and VMs in $PROJECT (asig-auryn-cmm).
 #
 #   gcp/up.sh        the generator and the DUTs (M1 to M4)
 #   gcp/up.sh m6     the nested-virtualization VM (M6) as well

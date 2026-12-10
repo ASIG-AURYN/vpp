@@ -6,6 +6,7 @@ add_vpp_plugin(auryn_spike
   auryn_spike.c
   node.c
   lpm.c
+  vrf.c
 
   MULTIARCH_SOURCES
   node.c

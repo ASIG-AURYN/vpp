@@ -2,7 +2,7 @@
 
 These answer the ten questions in [PROPOSAL.md's "Measurements before building"](../PROPOSAL.md#measurements-before-building).
 - Everything is tested in the Lima VM first.
-- The GCP runs use the same on-VM scripts, on Rocky 10 VMs in `cmm-gcp-sandbox2`, on a network of their own that is torn down after.
+- The GCP runs use the same on-VM scripts, on Rocky 10 VMs in `asig-auryn-cmm`, on a network of their own that is torn down after.
 - None of this is AURYN's data plane. The plugin and programs do the measured work and nothing else.
 
 ## What's here
@@ -45,7 +45,7 @@ extras/auryn/spikes/lima/run.sh m9    # or m5, m7, m8, m10
 
 The first run of `vm/build-vpp.sh` installs the build's dependencies with `dnf`, from appstream and crb. That may upgrade packages already on the VM, which is one reason the spikes have a VM of their own.
 
-**GCP.** Everything is in `cmm-gcp-sandbox2`, and every call names the project. Nothing changes gcloud's configured project.
+**GCP.** Everything is in `asig-auryn-cmm` (its Compute and IAP APIs enabled for the spikes, 2026-12-10), and every call names the project. Nothing changes gcloud's configured project.
 
 ```
 extras/auryn/spikes/gcp/up.sh [m6]    # network, NAT, firewall, VMs, the locators' routes
@@ -150,6 +150,17 @@ Lima: `aspk-vpp`, vz on Apple silicon, 8 vCPUs, Rocky 10.3, kernel 6.12.0-264.16
 | IPv4 mapped into the IPv6 two-level form | 362 to 365 | 10.7 | |
 | IPv6, probed per length present (62 lengths) | 585 to 653 | 33.3 | |
 | IPv6, with a /32 first level | 78 to 85 | 2.66 | |
+
+**M10, per VRF** (`vrf-bench`, the denylist's 28 IPv4 and 19 IPv6 martian and infrastructure prefixes, plus 5 operator entries per VRF; one lookup in ten inside a listed prefix):
+
+| VRFs | Layout | Memory a VRF | IPv4 ns | IPv6 ns |
+|---|---|---|---|---|
+| 1 | copied / shared | (IPv6: the bihash's fixed 8.5 MB) | 3.2 / 3.7 | 72 / 77 |
+| 100 | copied / shared | 136 / 107 KB | 3.5 / 3.7 | 71 / 79 |
+| 16,383 | copied (today's) | 60.6 KB, 992 MB in all | 14.0 | 205 |
+| 16,383 | shared | 18.1 KB, 297 MB in all | 8.5 | 118 |
+
+A shared table for the common entries costs a second lookup, which is cheap while everything fits in cache and wins at scale. PROPOSAL.md now has the shared denylist, and mtries sized by their contents.
 
 The IPv4 mtrie alone, with nothing else loaded, measured 2.9 ns; the 3.8 to 4.2 above has both mtries sharing the ply pool. `ip4_mtrie_8_memory_usage` reports 4 bytes empty: it leaves out the root ply in the shared pool, 256 leaves of 4 bytes.
 
