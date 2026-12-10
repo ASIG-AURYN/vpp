@@ -1,12 +1,12 @@
 # AURYN's data plane on VPP
 
-*Proposal, 2026-12-09. Nothing in it is built or decided.* It answers Chris's brief of 2026-12-09:
+*Proposal, 2026-12-09; revised 2026-12-10 from the spikes' measurements ([extras/auryn/spikes](spikes/README.md)). Nothing in it is built or decided.* It answers Chris's brief of 2026-12-09:
 - every layer runs on VPP: edge, flow and workload nodes;
 - NICs are taken with af_xdp;
 - maximum performance is the aim;
 - BPF stays only where it accelerates something.
 
-Where Claude argues against part of that brief, the brief stands and the argument is in [Where Claude disagrees](#where-claude-disagrees).
+The spikes measured that brief on GCP and found it doesn't hold there today. [The recommendation, after the spikes](#the-recommendation-after-the-spikes) says what Claude proposes instead, and [Where this departs from the brief](#where-this-departs-from-the-brief) says where and why. The design sections after it are the design for where VPP is still proposed, corrected where the spikes contradicted them.
 
 The document has two sources:
 - this VPP tree, v27.02-rc0, `abcb43861`; paths here are relative to its root;
@@ -15,6 +15,7 @@ The document has two sources:
 AURYN's [ARCHITECTURE.md](../../../auryn-ng/docs/ARCHITECTURE.md) is not changed by this proposal. It changes in the same commit as whatever part of this is decided.
 
 **Contents**
+0. [The recommendation, after the spikes](#the-recommendation-after-the-spikes)
 1. [What does not change](#what-does-not-change)
 2. [The shape of it](#the-shape-of-it)
 3. [Common machinery](#common-machinery)
@@ -27,12 +28,60 @@ AURYN's [ARCHITECTURE.md](../../../auryn-ng/docs/ARCHITECTURE.md) is not changed
 10. [Testing and parity](#testing-and-parity)
 11. [Deployment](#deployment)
 12. [Phases](#phases)
-13. [Measurements before building](#measurements-before-building)
+13. [Measurements: results and what's next](#measurements-results-and-whats-next)
 14. [Open questions](#open-questions)
-15. [Where Claude disagrees](#where-claude-disagrees)
+15. [Where this departs from the brief](#where-this-departs-from-the-brief)
 - Appendices: [A. Every table](#appendix-a-every-table), [B. API sketch](#appendix-b-api-sketch), [C. Startup configuration](#appendix-c-startup-configuration), [D. The XDP classifier](#appendix-d-the-xdp-classifier)
 
 ---
+
+## The recommendation, after the spikes
+
+The spikes ran in a Lima VM and on GCP (`asig-auryn-cmm`, `c3-standard-4` and `c4-standard-2` DUTs, a `c3-standard-8` generator and a nested `c3-standard-8`), on 2026-12-09 and 10. [The spikes' README](spikes/README.md) has every number; what decides the recommendation:
+
+| | What was measured | What it means |
+|---|---|---|
+| **M1** | gve (DQO RDA on C3 and C4) takes native XDP only with hardware GRO off, 2048-byte RX buffers, half its queues and an MTU of 2030 or less. AF_XDP **zero-copy fails**; only copy mode works. | VPP on gVNIC pays a copy each way, and an XDP NIC's MTU is about 2 KB. |
+| **M2** | At 190-byte frames: **native XDP** delivers the most (2.15 Mpps on C3, 2.35 on C4) at 11–19% of the VM's CPU. **tcx**, today's mechanism, is lossless to 0.8–1.6 Mpps at 24–44%. **VPP over af_xdp** is no faster to 1.6 Mpps, polls two cores flat out, loses half its capacity in flow mode on C3, and past what the NIC takes, **its transmit wedges for good** (the kernel's copy-mode TX on gve answers EAGAIN with an empty completion ring). | On GCP today, VPP is the slowest and the least robust of the three. |
+| **M3** | gve's RSS hashes the outer UDP source port. | The fabric's entropy port spreads load, as designed, on any data plane. |
+| **M4** | Idle CPU: VPP polling 51%; adaptive and interrupt 1–2%; XDP and tcx about 0. At 800 kpps VPP varies run to run from lossless to 31% loss; XDP was lossless every run. | VPP either holds cores or gives up its throughput; BPF does neither. |
+| **M5** | Non-root VPP works under SELinux with `CAP_NET_ADMIN`, `CAP_NET_RAW`, `CAP_BPF`, `CAP_PERFMON`, given a runtime directory, an `nnp_transition` rule and unpinned XDP maps. | Confinement is solvable. |
+| **M6** | vhost-user: sVirt isolates sockets once each is labelled for its guest; RTT equals vhost-net's; a VPP restart is a **1.07 s gap** a guest sees; and a guest can **tell vhost-user from vhost-net** by its missing offloads. | The workload node on VPP adds a tell and a visible upgrade. |
+| **M7** | VPP as a device's gateway differs from Linux in ways a device sees: ICMP errors at TTL 255, five to ten times Linux's error rate, no protocol unreachable, TCP to the gateway dropped instead of reset, no error for a packet that waits for ARP. | A persona to fix, or to choose. |
+| **M8** | A VPP restart stops fabric traffic for about 340 ms. | The floor, without a state segment. |
+| **M9** | The XDP classifier fails closed when VPP dies; when VPP deletes its interface, only AURYN's locator blackhole stops a leak. | The design's fallback holds, with the blackhole kept. |
+| **M10** | IPv4 in an mtrie: 3–5 ns; IPv4 mapped into an IPv6 structure: 360 ns; IPv6 per-length: 600 ns; IPv6 with a /32 first level: 80 ns. A shared denylist at 16,383 VRFs takes a third of the memory and is faster. | The LPM section below, revised. |
+
+They also found five bugs in VPP, fixed on this branch and worth sending upstream whatever is decided (the spikes' README, findings 1 to 6):
+- its clock runs 42% fast on GCP's C3 VMs, from a CPUID leaf it trusts unchecked;
+- af_xdp's TX kick loops forever on EAGAIN, and aborts VPP;
+- af_xdp's and vhost-user's CLIs pass strings unterminated;
+- the mtrie and RX-redirect functions a plugin needs aren't exported.
+
+**What Claude proposes, on that evidence:**
+
+1. **GCP regions, now: native XDP for the flow nodes and edges, not VPP.** Port `flow_ingress`, `edge_ingress` and `edge_emit` from tcx to XDP.
+   - **Why.** M2 measured XDP as the fastest of the three at the least CPU, and lossless at 800 kpps in every run.
+   - **The port is small.** The programs are already XDP-shaped: they parse, look up, rewrite and send. `bpf_fib_lookup` works in XDP and returns the next hop's MACs; `bpf_redirect_neigh`, which XDP lacks, is replaced by that lookup and `bpf_redirect` (or `XDP_TX`, out of the NIC it came in on).
+   - **Two things change.** The NIC needs M1's four gve settings, and its MTU is at most 2030, which the 1580-byte underlay fits. And XDP gets no GSO packets, which gve's GRO, off, already ensures. `TECHNICAL-DEBT.md:112` already names XDP as the edges' next step.
+   - **The parity harness, the maps and the agents stay as they are,** and `BPF_PROG_TEST_RUN` runs XDP programs too.
+2. **VPP where it gets a real NIC: M9's colo edge, built on stock VPP.**
+   - **The NIC.** DPDK or VPP's native drivers on metal, not AF_XDP on a virtual NIC.
+   - **Stock VPP where it fits:** its FIB and VRFs for the emit's routes; `linux-cp` with GoBGP or FRR for BGP; policers for the bps and pps caps AURYN hasn't built.
+   - **GUE, written as a generic VPP tunnel feature and offered upstream:** variants 0 and 1, both directions, usable by SRv6's behaviors. So AURYN's wire format rides on code FD.io tests and maintains, not ours alone.
+   - **A small AURYN plugin** for what VPP has no equivalent of: the edge's owner lookup and ingress SID, and later the flow layer's table if the flow nodes move too.
+   - The design sections below are that plugin's, and still hold where they don't depend on gve.
+3. **Workload nodes: stay on the kernel and the tcx gate.**
+   - M6: on vhost-user a device can tell its NIC isn't vhost-net, a VPP upgrade is a 1 s link flap every device sees, and every socket needs a per-guest label.
+   - M4: polling holds cores the nested guests need.
+   - Nothing measured shows the gate limiting a device.
+4. **Carry the LPM findings into today's BPF where they apply.**
+   - The shared denylist works the same in BPF: one LPM for the martians and infrastructure, plus one per VRF for the operators' entries, longest match wins. It saves the per-VRF copies there too.
+5. **Revisit VPP on GCP when its NIC path changes:**
+   - gve gains AF_XDP zero-copy for DQO in Rocky's kernel, and the copy-mode TX wedge is fixed;
+   - or DPDK's `net_gve` driver becomes acceptable. On GCP that needs vfio's no-IOMMU mode, a `TODO security:` relaxation, and it's unmeasured.
+
+The next measurements for this direction are in [Measurements: results and what's next](#measurements-results-and-whats-next): M11 to M14.
 
 ## What does not change
 
@@ -103,13 +152,14 @@ Each NIC VPP uses is an af_xdp interface (`src/plugins/af_xdp`), created with:
 
 | Option | Value | Why |
 |---|---|---|
-| `mode` | ZERO_COPY | the UMEM is VPP's buffer memory (`device.c:463-467`); copy mode only where the driver can't (veth in the lab) |
+| `mode` | ZERO_COPY where the driver takes it | the UMEM is VPP's buffer memory (`device.c:463-467`). **gve (DQO, Rocky's 6.12) doesn't: zero-copy fails `xsk_socket__create` with EINVAL, so on GCP it's copy mode (M1)** |
 | `rxq_num` | all (65535) | one AF_XDP socket per queue, spread over the workers (`device.c:751-764`) |
 | `rxq_size`, `txq_size` | 4096 | powers of two (`device.c:808-834`); measured, not settled |
 | `prog` | `/usr/lib/auryn/auryn_xdp.o` | ours, not `xsk_def_xdp_prog`; it must hold a map named `xsks_map` (`device.c:530-539`) |
 | `flags` | `MAC_REUSE`, `NO_SYSCALL_LOCK` | the kernel NIC's MAC, which the VPC and the kernel's neighbours know; and interrupt/adaptive mode, which the syscall lock refuses (`device.c:716-717`) |
 | `busy_poll_usecs` | 0, or measured | see [CPU and polling](#cpu-and-polling) |
 | `MULTI_BUFFER` | off | no frame exceeds one 2 KiB buffer: the underlay carries at most 1580 bytes |
+| gve itself | hardware GRO off, `rx-buf-len 2048`, half its queues (as many RX as TX), MTU ≤ 2030 | what gve DQO needs before it takes XDP at all (M1); GRO is set last, as the other changes can turn it back on |
 
 **The XDP program**, `auryn_xdp` ([Appendix D](#appendix-d-the-xdp-classifier)):
 - **To VPP:** IPv6, UDP to 6080, to one of the node's own /48 locators. On an edge's attachment-circuit NIC, also what goes to a VIP, a link, or a circuit's prefixes, except a health probe.
@@ -119,8 +169,9 @@ Each NIC VPP uses is an af_xdp interface (`src/plugins/af_xdp`), created with:
 
 **What af_xdp lacks, and why it doesn't matter here:**
 - **No checksum or GSO offload** (`device.c:967` sets only `VNET_HW_IF_CAP_INT_MODE`). The fabric's UDP checksum is always 0. A port rewrite or a flag clear is an incremental checksum update (`ip_csum_update`, `src/vnet/ip/ip_packet.h:171`). Nothing in the fabric is GSO: gve's hardware GRO is off and fixed, and `rx-udp-gro-forwarding` stays off (ARCHITECTURE.md, edge layer).
-- **No MTU setting through VPP** (`device.c:97-104`). The agent sets the netdev's MTU. See [measurements](#measurements-before-building) for gve's XDP limit.
+- **No MTU setting through VPP** (`device.c:97-104`). The agent sets the netdev's MTU. On gve, XDP takes 2030 at most (M1).
 - **Experimental** (`FEATURE.yaml`). The design leans on a small part of af_xdp: zero-copy RX and TX on one or two NICs with a custom program. That part gets its own soak test ([Phases](#phases)).
+- **On gve, measured (M1, M2):** no zero-copy, and copy mode's transmit wedges for good once offered more than the NIC takes, and once in M4 at a moderate rate. It is the kernel's AF_XDP copy-mode TX on gve, returning EAGAIN with an empty completion ring; VPP reaps completions every call. Only recreating the interface clears it. That alone keeps VPP over af_xdp off GCP for now ([the recommendation](#the-recommendation-after-the-spikes)).
 
 **gve's next hop is the VPC.**
 - On GCP every packet leaving a VM goes to the VPC's gateway MAC, whatever its destination. The kernel owns ND on the NIC; ND and RA pass to it.
@@ -301,7 +352,7 @@ The **flow record** in a bucket slot is the key (40 bytes) plus an index to a 64
 
 ### Threading
 
-- **Workers poll the NICs' queues,** spread by the NIC's RSS. The fabric's entropy, in the outer UDP source port and flow label, is what spreads the flow node's and edge's traffic. Whether gve hashes IPv6 UDP on its ports is [to measure](#measurements-before-building); if it doesn't, `soft-rss` (`src/plugins/soft-rss`) hands off by our pair hash.
+- **Workers poll the NICs' queues,** spread by the NIC's RSS. The fabric's entropy, in the outer UDP source port and flow label, is what spreads the flow node's and edge's traffic. gve does hash IPv6 UDP on its ports (M3: a fixed source port put every packet on one queue, a varying one spread them evenly), so `soft-rss` (`src/plugins/soft-rss`), handing off by our pair hash, is needed only for a NIC that doesn't.
 - **No handoff on the hot path.** A flow's two directions may land on two workers, as they land on two CPUs today. The state segment's tables are shared, and readers never lock.
   - Considered: handing off by bucket, so each bucket belongs to one worker and its tables need no atomics. That costs a handoff for (N−1)/N of packets, which loses at 2 to 6 workers, the sizes AURYN's machine types allow. Kept as a measured fallback.
 - **Config changes run on the main thread** through the binary API. Bulk messages are `is_mp_safe` (`src/vlib/api/memory_api.c:752-815`) and publish by pointer or index swap, freeing the old after `vlib_worker_wait_one_loop`. Nothing takes the worker barrier per epoch.
@@ -353,7 +404,30 @@ Records keep their C layouts, so the Go readers change their transport and nothi
   - Edges and flow nodes are `c3-standard-4` by default (`deploy/tofu/region/variables.tf`), and `c4-standard-2` in `cmm-gcp-sandbox`. On a 4-vCPU node that is the main thread plus 2 workers, leaving the agent and the kernel one physical core. On a 2-vCPU node it is the main thread and one worker.
 - **Interrupt or adaptive.** Workers run in adaptive rx-mode by default: polling under load, interrupts when idle (`VNET_HW_IF_CAP_INT_MODE`, which needs `no-syscall-lock`). Busy polling (`busy_poll_usecs`) and pure polling are kept for nodes that measure better with them.
   - Today's flow and edge nodes spend no CPU when idle. A region of 3 edges, 3 flow nodes and 2 workload nodes polling flat out would hold 16 vCPUs busy with nothing to do.
+  - **Measured (M4):** polling holds 51% of a `c3-standard-4` and 52% of a `c4-standard-2` at idle; adaptive and interrupt modes 1–2%; XDP and tcx about 0. Latency at 100 kpps is within a few µs for polling, XDP and tcx; adaptive and interrupt add about 10 µs at p50.
 - **Workload nodes** give VPP 2 workers and leave the rest to guests. Polling there competes with nested KVM guests for the same cores, so adaptive mode is the default and isn't optional.
+
+### S-BFD and path probes
+
+One node, `auryn-reflector`, does today's `auryn_reflect` and `auryn_record` (`auryn-ng/bpf/include/probe.h:79-218`) for every role. `auryn-fabric-input` dispatches it on slot 2's `c0bf`; on an edge, also for its own `src` address.
+
+**It answers a probe in place, after the same checks:**
+- **Outer:** UDP checksum 0, at least 120 bytes.
+- **Inner:** IPv6 to UDP 7784, payload length and UDP length both 32, a non-zero UDP checksum.
+- **Addresses:** the outer source within the region's /32, and the inner addresses equal to the outer ones.
+- **BFD:** version 1, length 24, a non-zero detect multiplier, M and A clear, D set, a non-zero `my_disc`. A wrong `your_disc` is `drop_reflector_discriminator`.
+
+**The answer:**
+- the outer and inner addresses swapped, the inner ports swapped, inner hop limit 255;
+- state Up, diag 0, F set if P was;
+- the discriminators swapped, `required_min_rx` 100,000, echo 0;
+- sent out the way it came, with the next hop's Ethernet header.
+
+**Its own probes' replies.** A reply (source port 7784) to this node's own probe updates the probe peers in the state segment (`auryn_probe_peers`'s fields), and is dropped. The agent reads them through the API, as it reads the pinned map today. A reply matching no peer counts `reflector_stray`.
+
+**Sending is unchanged:** the agents send probes from a UDP socket bound to the node's reflector SID, through the kernel, which still owns the NIC's transmit for its own traffic.
+
+**Path probes** use the reserved circuit 12287 (`ffff`) and need nothing of the edge beyond its emit (ARCHITECTURE.md, path probes).
 
 ## Edge
 
@@ -740,7 +814,7 @@ Each invariant AURYN holds today, and what holds it on VPP:
 | The gateway answers ARP/ND and echo as a Linux router would | it is a Linux router | it is VPP. **Its behavior differs, and is a decision** ([below](#the-gateways-persona)) |
 | No host link-locals toward workloads, only `fe80::1` | addresses removed, `addr_gen_mode=1` | `fe80::1` set as the only link-local; MLD for its solicited-node group is what VPP sends ([below](#the-gateways-persona)) |
 | Frames to devices are at least 60 bytes | `gate_to_inst`, `gate_from_copy` | `auryn-gate-in`, `auryn-copy-out` |
-| The virtio device a guest sees is ordinary | vhost-net, libvirt's defaults | vhost-user with the feature mask set to vhost-net's, checked from inside a guest ([measurements](#measurements-before-building)) |
+| The virtio device a guest sees is ordinary | vhost-net, libvirt's defaults | **not yet**: on vhost-user a guest sees no TX checksumming, scatter-gather or TSO, and no EVENT_IDX or RING_RESET (M6). A feature mask only removes what VPP has; `gso` and `event-idx` close part of the gap |
 | Nothing reaches a SID from a device | `5f00::/16` a martian at the gate and the flow layer | unchanged: `deny_lpm` |
 
 ### The gateway's persona
@@ -763,19 +837,30 @@ No single answer is "right": a real device's gateway is some router or other. Bu
 
 Claude leans to 2 for the roll, so nothing a device can see changes with it, and to 3 with M10's personas. *(For Chris to decide.)*
 
+**Measured (M7, in Lima, VPP against a Linux gateway set up as `plumb_linux.go` sets a port):**
+- ICMP errors from VPP carry TTL 255, where Linux's carry 64.
+- Echo replies to fragmented pings come back at TTL 63, not 64.
+- VPP answered 57 to 90 of 1,000 TTL-expiring probes to one destination in a second, where Linux answered 6.
+- VPP sends no protocol unreachable, and drops TCP to the gateway's ports silently where Linux resets it.
+- A TTL-expiring packet that has to wait for ARP is dropped with no error, because VPP checks TTL after the next hop resolves.
+- What matched: quote lengths, the IPv6 rate limits, and no RA, DAD or MLD from the gateway.
+
+Each is a line in this decision. The last is structural, the rest configuration or a small feature.
+
 ## Security and confinement
 
 **The new process.** `auryn-vpp` runs as user `auryn-vpp` in a new SELinux domain, `auryn_vpp_t`. It has only what its parts need:
 
 | Need | For | Capability or permission |
 |---|---|---|
-| Load and attach `auryn_xdp`, set queues | af_xdp | `CAP_NET_ADMIN`, `CAP_BPF`, and `CAP_PERFMON` if the CIQ kernel's verifier bug still applies (a `TODO security:` today, `deploy/agents/auryn-edge.service`) |
+| Load and attach `auryn_xdp`, set queues | af_xdp | `CAP_NET_ADMIN`, `CAP_BPF` and `CAP_PERFMON`: M5 found all three needed (without `CAP_PERFMON` the attach is refused), and neither `CAP_SYS_ADMIN` nor `CAP_IPC_LOCK` |
 | AF_XDP sockets | af_xdp | `CAP_NET_RAW` |
 | Pin the UMEM | af_xdp, buffers | `CAP_IPC_LOCK`, or `LimitMEMLOCK=infinity` |
 | Taps the agent made | tap v2 `attach` | `/dev/net/tun`, `/dev/vhost-net`; no namespace entry, so no `CAP_SYS_ADMIN` |
 | Sockets | API, stats, rings, vhost-user, memif | files under `/run/vpp` and `/run/auryn`, group `auryn` for the agents only |
 | Hugepages, if used | buffers | `hugetlbfs` access; VPP falls back to normal pages without them (`src/vlib/buffer.c:743-757`) |
 
+- **What M5 found the unit needs besides:** `unix { runtime-dir … }` (a system user has no `/run/user/<uid>`); a policy rule letting `init_t` enter the domain with `nnp_transition`, since `NoNewPrivileges=yes` blocks the transition otherwise; and XDP maps that aren't pinned under `/sys/fs/bpf`, which is root's alone and which VPP's af_xdp can't redirect libbpf from (or an af_xdp option to set libbpf's pin root, a small VPP change). audit2allow lists 25 rules for the domain (`spikes/README.md`, M5).
 - **Plugins.** Every VPP plugin is disabled but those the role needs (`plugins { plugin default { disable } }`): af_xdp, the auryn plugin, and on workload nodes vhost-user, tap, memif and ping. So nothing parses what it needn't.
 - **CLI.** VPP's CLI socket is root's alone.
 
@@ -790,9 +875,9 @@ Claude leans to 2 for the roll, so nothing a device can see changes with it, and
   - masking every virtio feature a device doesn't need (indirect descriptors among them, if the images work without them);
   - fuzzing the plugin's parsers and VPP's virtqueue code with the corpora `make fuzz` already has, through a harness that calls the nodes' per-packet functions ([Testing](#testing-and-parity));
   - keeping `auryn_vpp_t` unable to reach anything but its sockets, the NIC and hugepages.
-- **sVirt and the sockets.** Each vhost-user socket is labelled with its VM's MCS pair by the agent, so one guest's QEMU can't connect to another's socket. QEMU's `svirt_t` needs `connectto` on `auryn_vpp_t`'s stream sockets: a narrow rule, and a `TODO security:` until measured.
+- **sVirt and the sockets.** Each vhost-user socket is labelled `svirt_image_t` with its VM's MCS pair by the agent. **Measured (M6):** QEMU connects only then. As VPP makes it (`var_run_t`), or with another guest's pair, the connection is refused (`denied { write } … tclass=sock_file`), so one guest's QEMU can't reach another's socket. A refused guest also leaves `virsh start` waiting: QEMU waits for its first vhost-user connection before the guest runs.
 
-This is the strongest argument in [Where Claude disagrees](#where-claude-disagrees).
+This is one of the arguments in [Where this departs from the brief](#where-this-departs-from-the-brief).
 
 **The agents get simpler.**
 - `auryn-flow` and `auryn-edge` lose `CAP_BPF` and `CAP_PERFMON`, and keep `CAP_NET_ADMIN` only for the edge's VRF and health sockets. They hold no capabilities to talk to VPP, only the API socket's group.
@@ -817,7 +902,11 @@ This is the strongest argument in [Where Claude disagrees](#where-claude-disagre
 4. re-push the fabric;
 5. reconnect vhost-user.
 
-That is likely 1 to 3 seconds; [to measure](#measurements-before-building). A device sees it as a link flap, which is a tell. Today the same upgrade of the gate's BPF is invisible. Kernel upgrades take clones down either way.
+**Measured.**
+- On a fabric node, without the segment, traffic stops for about 340 ms per restart, SIGKILL or SIGTERM alike (M8: VPP's CLI in 230–270 ms, the af_xdp interface 50–90 ms more, config 30 ms).
+- A vhost-user guest saw a 1.07 s gap across a VPP restart that took 478 ms (M6).
+- A device sees that as a link flap, which is a tell. Today the same upgrade of the gate's BPF is invisible. Kernel upgrades take clones down either way.
+- **The fallback (M9).** When VPP dies or stops, the classifier stays attached and drops what is VPP's (`no_socket`), while the kernel's own traffic carries on. When VPP deletes its af_xdp interface, the program comes off, and the kernel forwards fabric packets back out (hop limit 63) unless AURYN's locator blackhole is there. It must stay.
 
 ## Testing and parity
 
@@ -870,34 +959,28 @@ That is likely 1 to 3 seconds; [to measure](#measurements-before-building). A de
 
 ## Phases
 
-Each phase ends with tests passing on both backends, and a region rolled onto it in a closed window.
+*(Revised 2026-12-10 for [the recommendation](#the-recommendation-after-the-spikes).)* Each phase ends with its tests passing, and a region rolled onto it in a closed window.
 
 | Phase | What | Exit |
 |---|---|---|
-| 0. Measure | [Measurements before building](#measurements-before-building), all of them | each answered, with the numbers in this document; a go or no-go from Chris |
-| 1. Plugin skeleton | `auryn-fabric-input`, `auryn_nh`, the TX path, `auryn_lpm`, the state segment, rings, counters, `auryn.api` with GoVPP bindings, `auryn_test_run`; `auryn_xdp`; the parity harness's VPP backend; S-BFD reflector and shift | vectors and the reflector's tests pass on VPP |
-| 2. Flow nodes | `auryn-flow` whole; expiry in VPP; FlowPeer on the API | every `*MatchesModel` test on both backends; a region whose flow nodes are part BPF, part VPP, rolled one node at a time; TRex numbers against BPF's |
-| 3. Edges | `auryn-edge-ingress`, `auryn-edge-emit`, `auryn_route`, the XDP health punt | the edge tests on both backends; load balancers' health through a roll; the emit spread over edges as before (ARCHITECTURE.md: 100, 90 and 110 of 300) |
-| 4. Workload L3 | vhost-user and taps, port tables, tunnels and midchains, the gate's L3 nodes, the hold ring, DNS holds, capture rings, the redirector's memif, resolvers | `TestEgressGate`, `TestOneHop`, `TestTelemetry`, the containment and east-west scenarios; a C8000v and an ASAv booting and running on vhost-user, keyhound on their captures |
-| 5. Workload L2 | bridge domains, wires, block ends, segment ports, the responder and learner | `TestSegmentAcrossNodes`, `TestBlockAcrossNodes`, `TestCopyBindings`, `TestResponders` |
-| 6. Retire BPF | delete `flow.bpf.c`, `edge.bpf.c`, `gate.bpf.c` and their Go loaders; keep `auryn_xdp` | nothing loads a tcx program on any node |
+| A. XDP on GCP | `flow_ingress`, `edge_ingress` and `edge_emit` as XDP programs: `bpf_fib_lookup` and `bpf_redirect` (or `XDP_TX`) for `bpf_redirect_neigh`; gve's four settings in the agents' NIC setup; the fabric NIC's MTU at 2000 | every `*MatchesModel` test under `BPF_PROG_TEST_RUN` with the XDP programs; M2's harness on the region's machine types against today's tcx; a region rolled one node at a time, since tcx and XDP nodes share a fabric |
+| B. The shared denylist | one LPM for the martians and infrastructure, one per VRF for the operators' entries, in the BPF of all three roles | the containment and VRF scenarios; memory at the region's VRF count |
+| C. Upstream | the five VPP fixes on this branch; a generic GUE tunnel feature for VPP | merged in FD.io, or carried with a reason |
+| D. The colo edge on VPP | the plugin's edge part on stock VPP (FIB, VRFs, `linux-cp`, GoBGP or FRR), DPDK or native drivers on the colo's NICs | M11 to M13 answered; the edge tests against a VPP backend of the parity harness; M9's edge rolled |
+| E. Flow nodes on VPP | only if D's numbers say a VPP flow node beats an XDP one where both get a real NIC | M2's harness, the two side by side |
 
-The fabric's wire format is the same throughout, so phase 2's region can stop there. Each later phase is worth its own decision.
+The workload node stays on the kernel and the tcx gate in every phase. Its design below is kept for the decision to revisit, not as a plan.
 
-## Measurements before building
+## Measurements: results and what's next
+
+M1 to M10 have been run; [the recommendation](#the-recommendation-after-the-spikes) sums them up and [the spikes' README](spikes/README.md) has them whole. What the recommended direction needs next:
 
 | # | Question | How |
 |---|---|---|
-| M1 | Does gve take AF_XDP zero-copy on C3 and C4 with Rocky 10's CIQ 6.12 kernel? With which queue format (GQI or DQO), at what MTU, and with what limit on queue counts with an XDP program attached? | VPP af_xdp on a `c3-standard-4` and a `c4-standard-2`; `ethtool -l`, the mode read back (`device.c:553-561`) |
-| M2 | Mpps per queue and per VM, RX, hairpin TX and two-NIC forwarding, for af_xdp on gve, against today's tcx programs on the same VM | TRex at 64, 128 and 512-byte inner packets |
-| M3 | Does gve's RSS spread IPv6 UDP by port? | the fabric's flows across `rxq` counters |
-| M4 | What does adaptive rx-mode cost in latency against polling, and in CPU when idle? | ping-pong through a flow node at 1 kpps and at line rate |
-| M5 | VPP as a non-root user in `auryn_vpp_t` with SELinux enforcing: af_xdp, the XDP program, hugepages | `make lima-agents`' checks, extended |
-| M6 | libvirt `vhostuser` with VPP as server, sVirt per-VM labels on the sockets, the shared memfd; a C8000v and an ASAv booting; the virtio features each guest reads, against vhost-net's | `show controllers` on IOS XE, `show interface` on ASA, the feature bits from inside a Linux guest |
-| M7 | What a device sees of VPP as its gateway: ICMP errors, rate limits, ND, MLD, echo | `TestOneHop` and a probe script from inside a namespace device |
-| M8 | Time to restart VPP on a workload node with the state segment, from exit to the first forwarded packet | the lab, then GCP |
-| M9 | `auryn_xdp`'s fallback: on VPP's crash, clean exit and `kill -9`, does fabric and VIP traffic fail closed, and does the kernel's traffic carry on? | the lab and an edge |
-| M10 | The IPv6 half of `auryn_lpm` with a full table's lengths: probes per lookup and ns per lookup. *Measured 2026-12-10 in Lima: the design above, revised from it* | a micro-benchmark with RIPE's table |
+| M11 | VPP's own IPv6 FIB with RIS's full table: its lookup probes each length present, as the proposal's first IPv6 design did, which M10 measured at 600 ns | load RIS's IPv6 table into a VPP FIB table; time lookups through `ip6-lookup` with the packet generator |
+| M12 | VPP on a colo NIC (DPDK or a native driver): Mpps and latency for the edge's ingress and emit, against the same programs as XDP on the same NIC | M2's generator and hairpin, on metal |
+| M13 | The cost of stock VPP's path against the spike's direct one: `ip6-input`, lookup and `ip6-rewrite` (locally originated, so no hop decrement) against `auryn-spike-hairpin`'s own rewrite | a `stock` mode in the hairpin node, M2's ladder |
+| M14 | The XDP port's numbers on the region's machine types, with the real programs rather than the spike's hairpin | phase A's exit |
 
 ## Open questions
 
@@ -907,28 +990,18 @@ The fabric's wire format is the same throughout, so phase 2's region can stop th
 - **Inline Snort** becomes cheap ([Capture](#capture-ids-and-keyhound)). Whether to use it is a policy decision, not a data-plane one.
 - **The edge's XDP maps**: written by the agent with `CAP_BPF`, or by VPP from API calls ([Security](#security-and-confinement)).
 - **The source port of an instance's packets**, which changes range ([above](#the-ports-vrf-and-the-one-hop)).
+- **The vhost-user tell**, if the workload node is ever revisited: VPP's `gso` and `event-idx` options close part of M6's gap; whether VPP has RING_RESET at all is unchecked.
+- **gve's low-rate tail:** every variant, XDP included, showed p99 past 2 ms at 1,000 pps (M4). Likely gve's interrupt moderation; unmeasured, and the same for any data plane.
 - **A Shield or Concentrator on VPP.** DXwire's Concentrators (M8) are Rust over QUIC, and a VPP edge doesn't change them. Whether a Concentrator should hand frames to a co-located VPP edge over memif is for M8.
 
-## Where Claude disagrees
+## Where this departs from the brief
 
-*(Chris's brief: VPP at every layer, for maximum performance. Claude agrees for flow nodes and edges, and disagrees for the workload node.)*
+*(Chris's brief, 2026-12-09: VPP at every layer, NICs by af_xdp, maximum performance. Claude recommends otherwise on GCP, from the spikes' measurements; the brief stands until Chris rules.)*
 
-**Flow nodes and edges: agreed.**
-- Their programs are self-contained, already structured as tables and per-packet functions, and stateless apart from the flow table, which the ring already knows how to drain and resync.
-- VPP's batching and prefetch should beat tcx, which pays for an `sk_buff` per packet. af_xdp keeps the kernel for everything else.
-- And the colo edge (M9) gets a forwarding plane that takes a full BGP table.
-
-**The workload node: Claude disagrees, for three reasons.**
-1. **Its bottleneck isn't the gate.** Workload nodes run nested KVM guests on C3 VMs: a C8000v and an ASAv, each on one virtio queue. The guests' own packet rates, nested, are far below what the kernel path moves, so making that path faster speeds up nothing a device does. M2 and M6 can show it either way, and that is what phase 0 is for.
-2. **It enlarges the boundary attackers face.** vhost-user maps every guest's memory into one C process that parses every guest's packets ([Security](#security-and-confinement)). A compromise there reaches every device on the node and the fabric. Today the same escape is held by sVirt in one QEMU.
-3. **It costs AURYN properties it built on purpose.**
-   - Today the gate upgrades without a lost packet. On VPP, a workload node's VPP restart is a link flap every device sees.
-   - NFQUEUE's hold, nftables' fence and the kernel's reverse-path check are replaced by mechanisms this proposal designs and nothing has run.
-
-**Claude's alternative.**
-- Build phases 0 to 3, and keep the workload node on today's tcx gate and kernel tunnels. The wire format makes them interoperate.
-- Revisit the workload node if M2 and M6 show the kernel path to be what limits the devices, or when the colo's metal hosts guests that aren't nested.
-- The workload sections are written in full so that decision can be made on the design, not on a sketch.
+- **On GCP, VPP over af_xdp isn't the maximum-performance option; native XDP is.** On gve today af_xdp gets copy mode only (M1). In it, VPP is no faster than XDP to 1.6 Mpps, holds two cores to poll, and its transmit wedges past what the NIC takes (M2). The brief's aim, maximum performance, points at XDP there.
+- **VPP stays in the plan where its strengths apply: a real NIC, a full BGP table, an ecosystem.** That's M9's colo edge, built on stock VPP with GUE offered upstream, so AURYN rides on tested code rather than a large private plugin.
+- **The workload node stays where it is.** This was Claude's view before the spikes, for three reasons. The guests, nested, aren't limited by the gate. vhost-user maps every guest's memory into one C process. And a VPP upgrade becomes a link flap. M6 measured the flap at 1.07 s and added a fourth reason, the offload tell; M4 measured what polling costs the guests' cores.
+- **The design below is kept whole,** so revisiting any of it, the workload node included, starts from a design and its measurements, not a sketch.
 
 ---
 

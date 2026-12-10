@@ -54,6 +54,8 @@ extras/auryn/spikes/gcp/run.sh m1     # then m2, m3, m4, m6, m10
 extras/auryn/spikes/gcp/down.sh       # tear it all down
 ```
 
+The runs recorded below were torn down on 2026-12-10, leaving `asig-auryn-cmm` as it was but for the Compute and IAP APIs, enabled for them.
+
 - **The VMs:**
   - `aspk-gen` (`c3-standard-8`): the generator and sink;
   - `aspk-dut-c3` (`c3-standard-4`) and `aspk-dut-c4` (`c4-standard-2`): the DUTs, the region's flow-node machine types;
