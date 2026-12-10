@@ -238,7 +238,7 @@ void clib_mem_trace (int enable);
 
 int clib_mem_is_traced (void);
 
-clib_mem_trace_t *clib_mem_trace_dup (clib_mem_heap_t *heap);
+__clib_returns_owned clib_mem_trace_t *clib_mem_trace_dup (clib_mem_heap_t *heap);
 void clib_mem_heap_set_trace (clib_mem_heap_t *h, int enabled);
 
 typedef struct
@@ -273,10 +273,10 @@ void *clib_mem_get_heap_base (clib_mem_heap_t * heap);
 uword clib_mem_get_heap_size (clib_mem_heap_t * heap);
 uword clib_mem_get_heap_free_space (clib_mem_heap_t * heap);
 
-u8 *format_clib_mem_usage (u8 * s, va_list * args);
-u8 *format_clib_mem_heap (u8 * s, va_list * va);
-u8 *format_clib_mem_heap_name (u8 *s, va_list *va);
-u8 *format_clib_mem_page_stats (u8 * s, va_list * va);
+u8 *format_clib_mem_usage (u8 *s, va_list *args) __clib_va_args ("int");
+u8 *format_clib_mem_heap (u8 *s, va_list *va) __clib_va_args ("clib_mem_heap_t *, int");
+u8 *format_clib_mem_heap_name (u8 *s, va_list *va) __clib_va_args ("clib_mem_heap_t *");
+u8 *format_clib_mem_page_stats (u8 *s, va_list *va) __clib_va_args ("clib_mem_page_stats_t *");
 
 /* Allocate virtual address space. */
 always_inline void *
@@ -355,8 +355,8 @@ int clib_mem_vm_create_fd (clib_mem_page_sz_t log2_page_size, char *fmt, ...) __
 uword clib_mem_get_fd_page_size (int fd);
 clib_mem_page_sz_t clib_mem_get_fd_log2_page_size (int fd);
 uword clib_mem_vm_reserve (uword start, uword size, u8 log2_align);
-u64 *clib_mem_vm_get_paddr (void *mem, clib_mem_page_sz_t log2_page_size,
-			    int n_pages);
+__clib_returns_owned u64 *clib_mem_vm_get_paddr (void *mem, clib_mem_page_sz_t log2_page_size,
+						 int n_pages);
 void clib_mem_destroy (void);
 int clib_mem_set_numa_affinity (u8 numa_node, int force);
 int clib_mem_set_default_numa_affinity ();
@@ -374,7 +374,7 @@ void clib_mem_trace_get (const clib_mem_heap_t *heap, uword offset,
 void clib_mem_trace_put (const clib_mem_heap_t *heap, uword offset,
 			 uword size);
 clib_mem_trace_main_t *clib_mem_trace_get_main ();
-u8 *format_clib_mem_trace (u8 *s, va_list *args);
+u8 *format_clib_mem_trace (u8 *s, va_list *args) __clib_va_args ("clib_mem_trace_main_t *, int");
 
 typedef struct
 {
@@ -432,9 +432,9 @@ typedef void *clib_mem_bulk_handle_t;
 clib_mem_bulk_handle_t clib_mem_bulk_init (u32 elt_sz, u32 align,
 					   u32 min_elts_per_chunk);
 void clib_mem_bulk_destroy (clib_mem_bulk_handle_t h);
-void *clib_mem_bulk_alloc (clib_mem_bulk_handle_t h);
+__clib_returns_owned void *clib_mem_bulk_alloc (clib_mem_bulk_handle_t h);
 void clib_mem_bulk_free (clib_mem_bulk_handle_t h, void *p);
-u8 *format_clib_mem_bulk (u8 *s, va_list *args);
+u8 *format_clib_mem_bulk (u8 *s, va_list *args) __clib_va_args ("clib_mem_bulk_handle_t");
 
 #include <vppinfra/error.h>	/* clib_panic */
 

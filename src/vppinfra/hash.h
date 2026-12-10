@@ -87,7 +87,7 @@ hash_capacity (void *v)
 }
 
 /* Returns 1 if the hash pair contains user data */
-always_inline uword
+__clib_vec_uses always_inline uword
 hash_is_user (void *v, uword i)
 {
   hash_t *h = hash_header (v);
@@ -98,9 +98,8 @@ hash_is_user (void *v, uword i)
 }
 
 /* Set the format function and format argument for a hash table */
-always_inline void
-hash_set_pair_format (void *v,
-		      format_function_t * format_pair, void *format_pair_arg)
+__clib_vec_uses always_inline void
+hash_set_pair_format (void *v, format_function_t *format_pair, void *format_pair_arg)
 {
   hash_t *h = hash_header (v);
   h->format_pair = format_pair;
@@ -108,7 +107,7 @@ hash_set_pair_format (void *v,
 }
 
 /* Set hash table flags */
-always_inline void
+__clib_vec_uses always_inline void
 hash_set_flags (void *v, uword flags)
 {
   hash_header (v)->flags |= flags;
@@ -180,7 +179,7 @@ indirect_pair_set (hash_pair_indirect_t * p, uword log2_alloc, uword len)
 __clib_vec_uses uword *_hash_get (void *v, uword key);
 
 /* internal routine to fetch value (key, value) pair for given key */
-hash_pair_t *_hash_get_pair (void *v, uword key);
+__clib_vec_uses hash_pair_t *_hash_get_pair (void *v, uword key);
 
 /* internal routine to unset a (key, value) pair */
 __clib_vec_resized __clib_vec_shrinks void *_hash_unset (void *v, uword key, void *old_value);
@@ -190,13 +189,13 @@ __clib_vec_resized __clib_vec_grows void *_hash_set3 (void *v, uword key, void *
 						      void *old_value);
 
 /* Resize a hash table */
-void *hash_resize (void *old, uword new_size);
+__clib_vec_resized void *hash_resize (void *old, uword new_size);
 
 /* duplicate a hash table */
-void *hash_dup (void *old);
+__clib_returns_owned __clib_vec_uses void *hash_dup (void *old);
 
 /* Returns the number of bytes used by a hash table */
-uword hash_bytes (void *v);
+__clib_vec_uses uword hash_bytes (void *v);
 
 /* Public macro to set a (key, value) pair, return the old value */
 #define hash_set3(h,key,value,old_value)				\
@@ -280,7 +279,7 @@ __clib_vec_frees extern void *_hash_free (void *v);
 /* Public macro to free a hash table */
 #define hash_free(h) (h) = _hash_free ((h))
 
-clib_error_t *hash_validate (void *v);
+__clib_vec_uses clib_error_t *hash_validate (void *v);
 
 /* Public inline function to get the number of value bytes for a hash table */
 always_inline uword
@@ -641,7 +640,8 @@ extern uword mem_key_equal (hash_t * h, uword key1, uword key2);
 
 extern uword vec_key_sum (hash_t * h, uword key);
 extern uword vec_key_equal (hash_t * h, uword key1, uword key2);
-extern u8 *vec_key_format_pair (u8 * s, va_list * args);
+extern u8 *vec_key_format_pair (u8 *s, va_list *args)
+  __clib_va_args ("void *, void *, hash_pair_t *");
 
 #define hash_create_vec(elts,key_bytes,value_bytes)	\
   hash_create2((elts),(key_bytes),(value_bytes),\
@@ -649,7 +649,8 @@ extern u8 *vec_key_format_pair (u8 * s, va_list * args);
 
 extern uword string_key_sum (hash_t * h, uword key);
 extern uword string_key_equal (hash_t * h, uword key1, uword key2);
-extern u8 *string_key_format_pair (u8 * s, va_list * args);
+extern u8 *string_key_format_pair (u8 *s, va_list *args)
+  __clib_va_args ("void *, void *, hash_pair_t *");
 
 /*
  * Note: if you plan to put a hash into shared memory,
@@ -689,12 +690,12 @@ extern u8 *string_key_format_pair (u8 * s, va_list * args);
                (hash_key_equal_function_t *) KEY_FUNC_POINTER_U32,	\
                0,0)
 
-u8 *format_hash (u8 * s, va_list * va);
+u8 *format_hash (u8 *s, va_list *va) __clib_va_args ("void *, int");
 
 /* Looks up input in hash table indexed by either vec string or
    c string (null terminated). */
-unformat_function_t unformat_hash_vec_string;
-unformat_function_t unformat_hash_string;
+unformat_function_t unformat_hash_vec_string __clib_va_args ("uword *, int *");
+unformat_function_t unformat_hash_string __clib_va_args ("uword *, int *");
 
 /* Main test routine. */
 int test_hash_main (unformat_input_t * input);
