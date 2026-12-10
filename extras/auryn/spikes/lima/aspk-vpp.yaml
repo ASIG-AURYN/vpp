@@ -1,0 +1,17 @@
+# The spikes' own Lima VM: the same Rocky 10.3 image as auryn-ng's auryn-dev
+# (lab/lima/auryn-dev.yaml), so the same kernel and SELinux, but nothing
+# mounted: the tree goes in by lima/sync.sh, and the VM can't touch the
+# Mac's home or a checkout. Made and started by lima/vm.sh.
+vmType: vz
+arch: aarch64
+cpus: 8
+memory: 16GiB
+disk: 40GiB
+images:
+  - location: "https://dl.rockylinux.org/pub/rocky/10.3/images/aarch64/Rocky-10-GenericCloud-Base-10.3-20261112.0.aarch64.qcow2"
+    arch: aarch64
+    digest: "sha256:a690512d4f0a9bb8dc0d17f2727ec561aa28d16055bf0cd33bd7ac80529d545c"
+mounts: []
+containerd:
+  system: false
+  user: false

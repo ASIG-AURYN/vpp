@@ -49,16 +49,20 @@ CLIB_CLI_TYPE (cli_type_af_xdp_num_rx_queues, static) = {
   .complete = complete_af_xdp_num_rx_queues,
 };
 
-/* a copy of the string argument, 0 if it was not given */
+/* a NUL-terminated copy of the string argument, 0 if it was not given:
+ * af_xdp_create_if hands these to libxdp and the kernel as C strings */
 static char *
 af_xdp_cli_string (cli_ctx_t *ctx, const char *name)
 {
   cli_value_t *v = cli_get (ctx, name);
+  u8 *s;
 
   if (v == 0)
     return 0;
 
-  return (char *) vec_dup (v->str);
+  s = vec_dup (v->str);
+  vec_add1 (s, 0);
+  return (char *) s;
 }
 
 static clib_error_t *

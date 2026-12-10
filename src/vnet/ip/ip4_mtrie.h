@@ -100,40 +100,40 @@ typedef struct
 /**
  * @brief Initialise an mtrie
  */
-void ip4_mtrie_16_init (ip4_mtrie_16_t *m);
-void ip4_mtrie_8_init (ip4_mtrie_8_t *m);
+__clib_export void ip4_mtrie_16_init (ip4_mtrie_16_t *m);
+__clib_export void ip4_mtrie_8_init (ip4_mtrie_8_t *m);
 
 /**
  * @brief Free an mtrie, It must be empty when free'd
  */
-void ip4_mtrie_16_free (ip4_mtrie_16_t *m);
-void ip4_mtrie_8_free (ip4_mtrie_8_t *m);
+__clib_export void ip4_mtrie_16_free (ip4_mtrie_16_t *m);
+__clib_export void ip4_mtrie_8_free (ip4_mtrie_8_t *m);
 
 /**
  * @brief Add a route/entry to the mtrie
  */
-void ip4_mtrie_16_route_add (ip4_mtrie_16_t *m,
+__clib_export void ip4_mtrie_16_route_add (ip4_mtrie_16_t *m,
 			     const ip4_address_t *dst_address,
 			     u32 dst_address_length, u32 adj_index);
-void ip4_mtrie_8_route_add (ip4_mtrie_8_t *m, const ip4_address_t *dst_address,
+__clib_export void ip4_mtrie_8_route_add (ip4_mtrie_8_t *m, const ip4_address_t *dst_address,
 			    u32 dst_address_length, u32 adj_index);
 
 /**
  * @brief remove a route/entry to the mtrie
  */
-void ip4_mtrie_16_route_del (ip4_mtrie_16_t *m,
+__clib_export void ip4_mtrie_16_route_del (ip4_mtrie_16_t *m,
 			     const ip4_address_t *dst_address,
 			     u32 dst_address_length, u32 adj_index,
 			     u32 cover_address_length, u32 cover_adj_index);
-void ip4_mtrie_8_route_del (ip4_mtrie_8_t *m, const ip4_address_t *dst_address,
+__clib_export void ip4_mtrie_8_route_del (ip4_mtrie_8_t *m, const ip4_address_t *dst_address,
 			    u32 dst_address_length, u32 adj_index,
 			    u32 cover_address_length, u32 cover_adj_index);
 
 /**
  * @brief return the memory used by the table
  */
-uword ip4_mtrie_16_memory_usage (ip4_mtrie_16_t *m);
-uword ip4_mtrie_8_memory_usage (ip4_mtrie_8_t *m);
+__clib_export uword ip4_mtrie_16_memory_usage (ip4_mtrie_16_t *m);
+__clib_export uword ip4_mtrie_8_memory_usage (ip4_mtrie_8_t *m);
 
 /**
  * @brief Format/display the contents of the mtrie

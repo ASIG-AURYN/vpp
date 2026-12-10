@@ -1,0 +1,10 @@
+---
+name: AURYN data-plane spike
+maintainer: AURYN <noreply@example.invalid>
+features:
+  - Generator and sink of AURYN-shaped fabric traffic (SRv6 in GUE on UDP 6080), with TSC latency
+  - A flow node's hairpin, in L2-rewrite and flow-table modes
+  - LPM micro-benchmark (ip4 mtrie and per-length IPv6 bihash)
+description: "Measurement only, for extras/auryn/PROPOSAL.md. Not a data plane."
+state: experimental
+properties: [CLI, MULTITHREAD]

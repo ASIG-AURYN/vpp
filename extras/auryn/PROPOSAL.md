@@ -206,15 +206,41 @@ Every BPF map becomes one of six kinds of table. [Appendix A](#appendix-a-every-
 
 ### LPM tables
 
-AURYN's LPM keys are a scope that is matched whole (a VRF, a site and circuit, an environment and VRF, a policy, VRF, protocol and port), then an address that is a real prefix (`auryn-ng/bpf/include/abi.h:308-384`). `auryn_lpm` keeps that shape:
-- **The scope** is hashed into a `u32` table ID. `scope → table` is a bihash.
-- **IPv4** (stored as `::ffff:a.b.c.d`, prefixes /96 to /128) goes to an `ip4_mtrie_16` per table (`src/vnet/ip/ip4_mtrie.h`). That is three dependent loads at most, and leaves are written with release stores (`ip4_mtrie.c:202`), so readers never lock.
-- **IPv6** goes to one `clib_bihash_24_8`, keyed by (table, prefix length, masked address), plus a 129-bit mask per table of the prefix lengths it holds. A lookup probes the lengths present, longest first, as VPP's own IPv6 forwarding does. Tables hold few distinct lengths: `deny_lpm`'s martians, an operator's denylist, a few per VRF.
-- **Updates.**
-  - `auryn_lpm_update` carries puts and deletes together. The plugin applies the puts longest prefix first, then the deletes shortest first: the order `syncLPM` keeps today (`auryn-ng/internal/dataplane/dataplane.go:619-695`, ARCHITECTURE.md:271). So a lookup always finds the old answer or the new one.
-  - It is marked `is_mp_safe`, so a class table's 170,000 entries go in without a barrier.
+AURYN's LPM keys are a scope that is matched whole (a VRF, a site and circuit, an environment and VRF, a policy, VRF, protocol and port), then an address that is a real prefix (`auryn-ng/bpf/include/abi.h:308-384`). `auryn_lpm` keeps that shape. *(Revised 2026-12-10 from M10's measurements, `extras/auryn/spikes/README.md`.)*
 
-For `class_lpm` with a full table of routes, roughly 170,000 entries (ARCHITECTURE.md:726), the IPv4 mtrie is about the size of VPP's own default FIB's. The IPv6 half carries up to about 50 distinct lengths, so its worst case is 50 probes. If measurement shows that, the IPv6 half gets a second level keyed by /32 that narrows the lengths to probe ([Open questions](#open-questions)).
+**The scope** is hashed into a `u32` table ID. `scope → table` is a bihash.
+
+**One table per family, chosen by the packet's IP version, never by the address's bits.** IPv4 isn't stored mapped into the IPv6 structure.
+- **Speed.** Mapped, every IPv4 prefix sits under the one /32 `::`, so the IPv6 form's first level can't narrow it. M10 measured 10.7 probes and about 360 ns a lookup over RIS's 1.25 million IPv4 prefixes, against 4 to 5 ns in an mtrie.
+- **Correctness.** An IPv6 packet carrying `::ffff:a.b.c.d` can't reach an IPv4 entry by construction. Today the flow layer relies on `drop_martian` for that.
+
+**Everything outside `auryn_lpm` keeps the mapped form.**
+- The pair hash and the bucket are over 16-byte mapped addresses (`flowhash.h`, pinned by the parity vectors), and so are the 40-byte flow key, `nat_rev`, the events and FlowPeer's messages. Changing them would move every flow's owner, and break parity with BPF nodes during a roll.
+- The agent sends prefixes as today: `prefixlen = 96 + n` over a mapped address for IPv4. The plugin unmaps them as it stores them, so neither the controller nor the agents change.
+
+**IPv4: VPP's mtrie, sized by the table.**
+- `ip4_mtrie_16`: a root of 64 Ki leaves, then 8-bit plies, so three dependent loads. Leaves are written with release stores (`ip4_mtrie.c:202`), so readers never lock. It costs 320 KiB before its first route.
+- `ip4_mtrie_8`: 8-bit plies throughout, four loads, about 1 KiB empty.
+- Measured over a full table, 3.8 to 4.2 ns against 5.1 to 5.4, and 49.6 MB each.
+- **Which to use.** The scopes multiply: up to 16,383 VRFs, each (site, circuit) pair, each (environment, VRF) pair, and `ingress_lpm`'s (policy, VRF, protocol, port). The 16-bit form for every scope would be thousands of tables at 320 KiB each, nearly all empty. So `ip4_mtrie_16` is for the tables a full table of routes may fill (`class_lpm`, `deny_lpm`, `auryn_route`), and `ip4_mtrie_8` for the rest.
+- **The exports.** Neither mtrie's `init`, `route_add`, `route_del`, `free` or `memory_usage` is exported from libvnet. The spike's branch adds `__clib_export` to them, a change to upstream or carry.
+
+**IPv6: a bihash, with a first level by /32.**
+- **The main table** is one `clib_bihash_24_8` keyed by (table, prefix length, masked address).
+- **The first level** is a `clib_bihash_8_16` keyed by (table, the address's top 32 bits). Its value is a bitmap of the prefix lengths, 32 to 128, present under that /32.
+- **A lookup:**
+  1. one first-level probe;
+  2. then the main table at each length in the bitmap, longest first;
+  3. then the few lengths shorter than /32 that the table holds (17 in RIS's table).
+- **Measured over RIS's 312,000 IPv6 prefixes:** 2.67 probes and 80 to 85 ns a lookup.
+  - The first design probed every length present, longest first, as VPP's own IPv6 forwarding does. With RIS's 62 distinct lengths that was 33.3 probes and about 600 ns.
+  - Small tables (a VRF's few prefixes, the martians) behave the same in either form. The first level costs one probe and saves the rest.
+- **Updates** keep the first level in step. A put sets its length's bit under the prefix's /32. A delete clears it when the last prefix of that length under that /32 goes, which needs a count per bit, or a probe of the main table, on delete only.
+
+**Updates.**
+- `auryn_lpm_update` carries puts and deletes together. The plugin applies the puts longest prefix first, then the deletes shortest first: the order `syncLPM` keeps today (`auryn-ng/internal/dataplane/dataplane.go:619-695`, ARCHITECTURE.md:271). So a lookup always finds the old answer or the new one.
+- It is marked `is_mp_safe`, so a class table's 170,000 entries go in without a barrier.
+- The first level's bit is set before the main table's entry is put, and cleared after it is deleted. So a lookup never misses a length that holds an entry.
 
 ### The state segment
 
@@ -848,14 +874,13 @@ The fabric's wire format is the same throughout, so phase 2's region can stop th
 | M7 | What a device sees of VPP as its gateway: ICMP errors, rate limits, ND, MLD, echo | `TestOneHop` and a probe script from inside a namespace device |
 | M8 | Time to restart VPP on a workload node with the state segment, from exit to the first forwarded packet | the lab, then GCP |
 | M9 | `auryn_xdp`'s fallback: on VPP's crash, clean exit and `kill -9`, does fabric and VIP traffic fail closed, and does the kernel's traffic carry on? | the lab and an edge |
-| M10 | The IPv6 half of `auryn_lpm` with a full table's lengths: probes per lookup and ns per lookup | a micro-benchmark with RIPE's table |
+| M10 | The IPv6 half of `auryn_lpm` with a full table's lengths: probes per lookup and ns per lookup. *Measured 2026-12-10 in Lima: the design above, revised from it* | a micro-benchmark with RIPE's table |
 
 ## Open questions
 
 - **Owner 0.** The edge treats ring owner 0 as no owner (`edge.bpf.c:295-299`); the flow node doesn't (`flow.bpf.c`, `do_ingress`). The port has to pick one meaning for both. This is today's behavior, not something the port adds.
 - **The gateway's persona** ([above](#the-gateways-persona)).
 - **Events from flow nodes.** On GCP, flow nodes write `flow.events` with no Vector configured to ship them (`deploy/tofu`, only `workload.tf` sets the attributes). That is unchanged by this, but phase 2 is a good time to close it.
-- **The IPv6 LPM** may need a second level if M10 shows too many probes.
 - **Inline Snort** becomes cheap ([Capture](#capture-ids-and-keyhound)). Whether to use it is a policy decision, not a data-plane one.
 - **The edge's XDP maps**: written by the agent with `CAP_BPF`, or by VPP from API calls ([Security](#security-and-confinement)).
 - **The source port of an instance's packets**, which changes range ([above](#the-ports-vrf-and-the-one-hop)).

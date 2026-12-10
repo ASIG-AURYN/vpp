@@ -380,8 +380,8 @@ clib_error_t *vnet_hw_interface_set_class (vnet_main_t * vnm, u32 hw_if_index,
 					   u32 new_hw_class_index);
 
 /* Redirect rx pkts to node */
-int vnet_hw_interface_rx_redirect_to_node (vnet_main_t * vnm, u32 hw_if_index,
-					   u32 node_index);
+__clib_export int vnet_hw_interface_rx_redirect_to_node (vnet_main_t *vnm, u32 hw_if_index,
+							 u32 node_index);
 
 void vnet_hw_interface_init_for_class (vnet_main_t * vnm, u32 hw_if_index,
 				       u32 hw_class_index, u32 hw_instance);

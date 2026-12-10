@@ -1,0 +1,51 @@
+#!/bin/bash
+# Builds VPP with the spike's plugins, and the spike's BPF objects, on a
+# Rocky 10 node: the Lima VM or a GCP spike VM. Run as a user with sudo, from
+# the unpacked tree (lima/sync.sh or gcp/push.sh put it in ~/vpp-spike).
+#
+#   build-vpp.sh [--deps-only]
+#
+# Installs to /opt/auryn-spike/vpp; the BPF objects go to
+# /opt/auryn-spike/bpf. Idempotent: a second run rebuilds what changed.
+set -euo pipefail
+
+SRC=${SRC:-$HOME/vpp-spike}
+BUILD=${BUILD:-$HOME/vpp-spike-build}
+PREFIX=/opt/auryn-spike/vpp
+PLUGINS="af_xdp,auryn_spike,vhost-user,tap,memif,ping"
+
+deps() {
+	sudo dnf -y -q install dnf-plugins-core
+	sudo dnf config-manager --set-enabled crb
+	sudo dnf -y -q install gcc gcc-c++ clang llvm cmake ninja-build make git \
+		python3 python3-ply python3-pip \
+		libxdp-devel libxdp-static libbpf-devel libbpf-static xdp-tools bpftool \
+		elfutils-libelf-devel zlib-devel \
+		numactl-devel libuuid-devel openssl-devel kernel-headers \
+		iproute ethtool tcpdump jq
+}
+
+deps
+[ "${1:-}" = "--deps-only" ] && exit 0
+
+cd "$SRC"
+mkdir -p "$BUILD"
+if [ ! -f "$BUILD/build.ninja" ]; then
+	cmake -G Ninja -S src -B "$BUILD" \
+		-DCMAKE_BUILD_TYPE=release \
+		-DCMAKE_INSTALL_PREFIX="$PREFIX" \
+		-DVPP_PLUGINS="$PLUGINS"
+fi
+ninja -C "$BUILD"
+sudo ninja -C "$BUILD" install >/dev/null
+
+sudo mkdir -p /opt/auryn-spike/bpf
+make -C extras/auryn/spikes/bpf OUT="$BUILD/bpf"
+sudo install -m 0644 "$BUILD"/bpf/*.o /opt/auryn-spike/bpf/
+
+# The spike's own scripts, where every other script expects them.
+sudo rm -rf /opt/auryn-spike/spikes
+sudo cp -r extras/auryn/spikes /opt/auryn-spike/spikes
+
+echo "vpp: $("$PREFIX/bin/vpp" -v 2>/dev/null || true)"
+ls "$PREFIX"/lib*/vpp_plugins/ | grep -E 'af_xdp|auryn_spike|vhost|tap|memif|ping'
